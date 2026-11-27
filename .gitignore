@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+venv/
+.venv/
+env/
+
+# Testing & caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+
+# Streamlit secrets & local temp outputs
+.streamlit/secrets.toml
+exports/
+tmp/
+*.tif
+*.gpkg
+*.dxf
+*.kmz
+*.shp
+*.gdb/
