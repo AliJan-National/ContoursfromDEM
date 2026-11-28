@@ -5,14 +5,13 @@ from __future__ import annotations
 import hashlib
 import html
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import folium
 import pandas as pd
-import requests
 import streamlit as st
 from folium.plugins import Draw, Fullscreen, MiniMap, MousePosition
-from shapely.geometry import mapping
+from shapely.geometry import box, mapping
 from streamlit_folium import st_folium
 
 from src.contours import generate_contours
@@ -26,9 +25,8 @@ from src.exporters import (
     export_kmz_bytes,
     export_shapefile_zip_bytes,
 )
+from src.geocoding import PlaceSuggestion, search_place_suggestions
 from src.geometry import (
-    MAX_AOI_KM2,
-    MIN_AOI_KM2,
     bbox_to_polygon,
     center_box_to_polygon,
     detect_utm_epsg,
@@ -57,26 +55,25 @@ st.set_page_config(
 st.markdown(
     """
 <style>
-/* Compact precision QGIS/CAD workstation polish */
 .block-container {
-    padding-top: 1.15rem;
+    padding-top: 1.05rem;
     padding-bottom: 1.5rem;
-    padding-left: 1.5rem;
-    padding-right: 1.5rem;
+    padding-left: 1.4rem;
+    padding-right: 1.4rem;
 }
 [data-testid="stSidebar"] {
     background: linear-gradient(180deg, #0D1526 0%, #090F1D 100%);
     border-right: 1px solid #1E293B;
 }
 [data-testid="stSidebar"] .block-container {
-    padding-top: 1rem;
+    padding-top: 0.9rem;
 }
 .tc-banner {
     background: linear-gradient(135deg, #0F172A 0%, #162238 55%, #0D2638 100%);
     border: 1px solid #1E3A5F;
     border-radius: 12px;
-    padding: 14px 20px;
-    margin-bottom: 14px;
+    padding: 13px 18px;
+    margin-bottom: 12px;
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
@@ -85,14 +82,14 @@ st.markdown(
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
 }
 .tc-title {
-    font-size: 1.35rem;
+    font-size: 1.32rem;
     font-weight: 700;
     color: #F8FAFC;
     letter-spacing: -0.01em;
     margin: 0;
 }
 .tc-subtitle {
-    font-size: 0.84rem;
+    font-size: 0.83rem;
     color: #94A3B8;
     margin: 2px 0 0 0;
 }
@@ -139,7 +136,7 @@ st.markdown(
     letter-spacing: 0.05em;
 }
 .tc-kpi-val {
-    font-size: 1.15rem;
+    font-size: 1.12rem;
     font-weight: 700;
     color: #F8FAFC;
     margin-top: 2px;
@@ -169,6 +166,12 @@ st.markdown(
     letter-spacing: 0.07em;
     margin: 10px 0 4px 0;
 }
+.tc-suggest-hdr {
+    font-size: 0.78rem;
+    color: #67E8F9;
+    font-weight: 600;
+    margin: 2px 0 6px 0;
+}
 div[data-testid="stTabs"] button[data-baseweb="tab"] {
     font-weight: 600;
     padding: 8px 16px;
@@ -179,8 +182,13 @@ div[data-testid="stTabs"] button[data-baseweb="tab"] {
 )
 
 # ---------------------------------------------------------------------------
-# Style Presets & Scenic Sample Sites
+# Constants, Presets & Demo Locations (Default: Saudi Arabia)
 # ---------------------------------------------------------------------------
+_DEFAULT_KSA_CENTER = [24.20000, 45.00000]
+_DEFAULT_KSA_ZOOM = 6
+_DEFAULT_RIYADH_LAT = 24.71360
+_DEFAULT_RIYADH_LON = 46.67530
+
 STYLE_PRESETS = {
     "Cyber Survey (Amber + Cyan)": {
         "major_color": "#F59E0B",
@@ -211,20 +219,25 @@ STYLE_PRESETS = {
 
 SAMPLE_LOCATIONS = {
     "Select a demo site...": None,
+    "AlUla / Sharaan Canyon (Saudi Arabia)": (38.035, 26.645, 5.0, 5.0),
+    "Abha / Al-Soudah Mountains (Saudi Arabia)": (42.370, 18.270, 5.0, 5.0),
+    "Edge of the World / Tuwaiq (Riyadh, KSA)": (45.992, 24.945, 5.0, 5.0),
+    "Hatta Mountains (UAE)": (56.120, 24.800, 5.0, 5.0),
+    "Grand Canyon Rim (USA - 3DEP 10m)": (-112.140, 36.060, 5.0, 5.0),
     "Zermatt / Matterhorn Valley (Alps)": (7.705, 45.985, 5.0, 5.0),
-    "Grand Canyon Rim (USA - 3DEP 10m)": (-112.14, 36.06, 5.0, 5.0),
-    "Mount Fuji Slope (Japan)": (138.73, 35.36, 6.0, 6.0),
-    "Hatta Mountains (UAE)": (56.12, 24.80, 5.0, 5.0),
 }
 
 
 def _init_session_state() -> None:
     defaults = {
-        "map_center": [45.985, 7.705],
-        "map_zoom": 12,
+        "map_center": list(_DEFAULT_KSA_CENTER),
+        "map_zoom": _DEFAULT_KSA_ZOOM,
         "map_nonce": 0,
+        "fly_toggle": False,
         "drawn_aoi": None,
+        "_last_map_draw_json": None,
         "dem_cache": {},
+        "overlay_cache": {},
         "active_dem": None,
         "active_contours": None,
         "active_style": None,
@@ -234,6 +247,16 @@ def _init_session_state() -> None:
         "minor_color": "#38BDF8",
         "label_color": "#FEF3C7",
         "label_halo_color": "#0B1220",
+        "place_query_input": "",
+        "_last_searched_query": "",
+        "place_suggestions": [],
+        "selected_place_label": "",
+        "goto_lat": _DEFAULT_RIYADH_LAT,
+        "goto_lon": _DEFAULT_RIYADH_LON,
+        "goto_zoom": 12,
+        "sb_center_lat": _DEFAULT_RIYADH_LAT,
+        "sb_center_lon": _DEFAULT_RIYADH_LON,
+        "aoi_mode": "Draw on Map",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -243,34 +266,86 @@ def _init_session_state() -> None:
 _init_session_state()
 
 
-def _geocode_place(query: str) -> tuple[float, float, str] | None:
-    """Resolve a place name or 'lat, lon' string into (lat, lon, display_name)."""
-    q = query.strip()
-    if not q:
-        return None
-    if "," in q:
-        parts = [p.strip() for p in q.split(",")]
-        if len(parts) == 2:
-            try:
-                lat, lon = float(parts[0]), float(parts[1])
-                if -85 <= lat <= 85 and -180 <= lon <= 180:
-                    return lat, lon, f"{lat:.4f}, {lon:.4f}"
-            except ValueError:
-                pass
-    try:
-        resp = requests.get(
-            "https://nominatim.openstreetmap.org/search",
-            params={"q": q, "format": "json", "limit": 1},
-            headers={"User-Agent": "TerraContourStudio/1.0"},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        hits = resp.json()
-        if hits:
-            return float(hits[0]["lat"]), float(hits[0]["lon"]), hits[0].get("display_name", q)
-    except Exception:
-        return None
-    return None
+@st.cache_data(ttl=1800, show_spinner=False)
+def _cached_place_search(query: str) -> list[dict]:
+    """Cache city/place autocomplete queries across reruns."""
+    hits = search_place_suggestions(query, max_results=6)
+    return [asdict(h) for h in hits]
+
+
+def _set_map_view(lat: float, lon: float, zoom: int) -> None:
+    """Update map view coordinates; micro-epsilon guarantees re-centering if panned away."""
+    st.session_state["fly_toggle"] = not st.session_state["fly_toggle"]
+    eps = 1e-7 if st.session_state["fly_toggle"] else 0.0
+    st.session_state["map_center"] = [round(float(lat), 6) + eps, round(float(lon), 6)]
+    st.session_state["map_zoom"] = int(zoom)
+
+
+def _select_suggestion_cb(sug: dict) -> None:
+    """Callback when user clicks a city/place suggestion pill."""
+    lat = float(sug["lat"])
+    lon = float(sug["lon"])
+    zoom = int(sug["zoom"])
+    _set_map_view(lat, lon, zoom)
+    st.session_state["goto_lat"] = round(lat, 5)
+    st.session_state["goto_lon"] = round(lon, 5)
+    st.session_state["goto_zoom"] = zoom if zoom in (5, 6, 8, 10, 11, 12, 13, 14, 15) else 12
+    st.session_state["sb_center_lat"] = round(lat, 5)
+    st.session_state["sb_center_lon"] = round(lon, 5)
+    st.session_state["selected_place_label"] = f"{sug['label']} ({lat:.4f}, {lon:.4f})"
+    st.session_state["place_suggestions"] = []
+
+
+def _dismiss_suggestions_cb() -> None:
+    st.session_state["place_suggestions"] = []
+
+
+def _fly_to_goto_cb() -> None:
+    lat = float(st.session_state["goto_lat"])
+    lon = float(st.session_state["goto_lon"])
+    zoom = int(st.session_state["goto_zoom"])
+    _set_map_view(lat, lon, zoom)
+    st.session_state["sb_center_lat"] = round(lat, 5)
+    st.session_state["sb_center_lon"] = round(lon, 5)
+    st.session_state["selected_place_label"] = f"Coordinates ({lat:.5f}, {lon:.5f})"
+
+
+def _create_box_at_goto_cb() -> None:
+    lat = float(st.session_state["goto_lat"])
+    lon = float(st.session_state["goto_lon"])
+    poly = center_box_to_polygon(lon, lat, 4.0, 4.0)
+    st.session_state["drawn_aoi"] = poly
+    st.session_state["aoi_mode"] = "Draw on Map"
+    st.session_state["sb_center_lat"] = round(lat, 5)
+    st.session_state["sb_center_lon"] = round(lon, 5)
+    _set_map_view(lat, lon, 12)
+    st.session_state["selected_place_label"] = f"4×4 km AOI at ({lat:.5f}, {lon:.5f})"
+
+
+def _demo_site_cb() -> None:
+    pick = st.session_state.get("demo_site_select", "Select a demo site...")
+    coords = SAMPLE_LOCATIONS.get(pick)
+    if coords is None:
+        return
+    dlon, dlat, dw, dh = coords
+    st.session_state["drawn_aoi"] = center_box_to_polygon(dlon, dlat, dw, dh)
+    st.session_state["aoi_mode"] = "Draw on Map"
+    st.session_state["goto_lat"] = round(dlat, 5)
+    st.session_state["goto_lon"] = round(dlon, 5)
+    st.session_state["goto_zoom"] = 12
+    st.session_state["sb_center_lat"] = round(dlat, 5)
+    st.session_state["sb_center_lon"] = round(dlon, 5)
+    st.session_state["selected_place_label"] = f"{pick} ({dlat:.4f}, {dlon:.4f})"
+    _set_map_view(dlat, dlon, 12)
+
+
+def _clear_drawn_aoi_cb() -> None:
+    st.session_state["drawn_aoi"] = None
+    st.session_state["_last_map_draw_json"] = None
+    st.session_state["map_nonce"] += 1
+    st.session_state["active_dem"] = None
+    st.session_state["active_contours"] = None
+    st.session_state["export_cache"] = {}
 
 
 def _style_signature(style: ContourStyleConfig) -> str:
@@ -292,6 +367,204 @@ def _get_or_build_export(
     return cache[cache_key]
 
 
+def _build_invariant_base_map() -> folium.Map:
+    """Build a deterministic base Folium map so sidebar reruns never reload tiles."""
+    fmap = folium.Map(
+        location=list(_DEFAULT_KSA_CENTER),
+        zoom_start=_DEFAULT_KSA_ZOOM,
+        tiles=None,
+        control_scale=True,
+    )
+
+    tl_osm = folium.TileLayer(
+        tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+        attr="OpenStreetMap contributors",
+        name="OpenStreetMap (Streets)",
+        show=True,
+    )
+    tl_osm._id = "osm_streets"
+    tl_osm.add_to(fmap)
+
+    tl_sat = folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri World Imagery",
+        name="Satellite Imagery",
+        show=False,
+    )
+    tl_sat._id = "esri_sat"
+    tl_sat.add_to(fmap)
+
+    tl_topo = folium.TileLayer(
+        tiles="https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+        attr="OpenTopoMap (CC-BY-SA)",
+        name="Topographic (OpenTopoMap)",
+        show=False,
+    )
+    tl_topo._id = "open_topo"
+    tl_topo.add_to(fmap)
+
+    tl_dark = folium.TileLayer(
+        tiles="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+        attr="CartoDB Dark Matter",
+        name="Dark CAD Base",
+        show=False,
+    )
+    tl_dark._id = "carto_dark"
+    tl_dark.add_to(fmap)
+
+    tl_roads = folium.TileLayer(
+        tiles="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri Roads & Labels",
+        name="Street & Road Labels Overlay",
+        overlay=True,
+        show=False,
+    )
+    tl_roads._id = "esri_roads"
+    tl_roads.add_to(fmap)
+
+    Draw(
+        export=False,
+        position="topleft",
+        draw_options={
+            "polyline": False,
+            "circle": False,
+            "circlemarker": False,
+            "marker": False,
+            "polygon": {"shapeOptions": {"color": "#22D3EE", "weight": 2}},
+            "rectangle": {"shapeOptions": {"color": "#22D3EE", "weight": 2}},
+        },
+        edit_options={"edit": True, "remove": True},
+    ).add_to(fmap)
+
+    MousePosition(position="bottomleft", prefix="Lat / Lon:", num_digits=5).add_to(fmap)
+    MiniMap(toggle_display=True, position="bottomright", minimized=True).add_to(fmap)
+    Fullscreen(position="topright").add_to(fmap)
+    return fmap
+
+
+def _build_overlay_feature_groups(
+    preview_aoi,
+    active_dem: DEMFetchResult | None,
+    active_contours: ContourResult | None,
+    draw_style: ContourStyleConfig,
+    show_dem_overlay: bool,
+    dem_overlay_mode: str,
+) -> list[folium.FeatureGroup]:
+    """Create dynamic FeatureGroups overlaid via feature_group_to_add without map reloads."""
+    groups: list[folium.FeatureGroup] = []
+
+    if active_dem is not None and show_dem_overlay:
+        ov_key = f"{id(active_dem)}_{dem_overlay_mode}"
+        ov_cache = st.session_state["overlay_cache"]
+        if ov_key not in ov_cache:
+            ov_cache.clear()
+            ov_cache[ov_key] = build_dem_overlay_image(active_dem, mode=dem_overlay_mode)
+        rgba_img, img_bounds = ov_cache[ov_key]
+        fg_dem = folium.FeatureGroup(name=f"DEM {dem_overlay_mode}", show=True)
+        folium.raster_layers.ImageOverlay(
+            image=rgba_img,
+            bounds=img_bounds,
+            mercator_project=True,
+            opacity=0.72,
+            name=f"DEM {dem_overlay_mode}",
+        ).add_to(fg_dem)
+        groups.append(fg_dem)
+
+    if preview_aoi is not None:
+        fg_aoi = folium.FeatureGroup(name="AOI Boundary", show=True)
+        folium.GeoJson(
+            mapping(preview_aoi),
+            style_function=lambda _: {
+                "color": "#22D3EE",
+                "weight": 2.2,
+                "dashArray": "6, 4",
+                "fillColor": "#06B6D4",
+                "fillOpacity": 0.06,
+            },
+        ).add_to(fg_aoi)
+        groups.append(fg_aoi)
+
+    if active_contours is not None:
+        wgs_gdf = active_contours.contours_wgs84_gdf
+
+        minor_wgs = wgs_gdf[wgs_gdf["IS_MAJOR"] == 0]
+        if not minor_wgs.empty:
+            minor_vis = minor_wgs[["ELEV", "TYPE", "LABEL", "UNIT", "geometry"]].copy()
+            if len(minor_vis) > 1500:
+                minor_vis["geometry"] = minor_vis.geometry.simplify(0.00003, preserve_topology=False)
+            minor_dash = "6, 5" if draw_style.minor_line_style == "Dashed" else None
+            fg_minor = folium.FeatureGroup(name="Minor Contours", show=True)
+            folium.GeoJson(
+                minor_vis.__geo_interface__,
+                style_function=lambda _, col=draw_style.minor_color, w=draw_style.minor_width, d=minor_dash: {
+                    "color": col,
+                    "weight": w,
+                    "opacity": 0.85,
+                    "dashArray": d,
+                },
+                tooltip=folium.GeoJsonTooltip(
+                    fields=["TYPE", "LABEL", "UNIT"],
+                    aliases=["Contour:", "Elevation:", "Unit:"],
+                ),
+            ).add_to(fg_minor)
+            groups.append(fg_minor)
+
+        major_wgs = wgs_gdf[wgs_gdf["IS_MAJOR"] == 1]
+        if not major_wgs.empty:
+            major_vis = major_wgs[["ELEV", "TYPE", "LABEL", "UNIT", "geometry"]].copy()
+            if len(major_vis) > 1200:
+                major_vis["geometry"] = major_vis.geometry.simplify(0.00003, preserve_topology=False)
+            major_dash = "8, 5" if draw_style.major_line_style == "Dashed" else None
+            fg_major = folium.FeatureGroup(name="Major Contours", show=True)
+            folium.GeoJson(
+                major_vis.__geo_interface__,
+                style_function=lambda _, col=draw_style.major_color, w=draw_style.major_width, d=major_dash: {
+                    "color": col,
+                    "weight": w,
+                    "opacity": 0.96,
+                    "dashArray": d,
+                },
+                tooltip=folium.GeoJsonTooltip(
+                    fields=["TYPE", "LABEL", "UNIT"],
+                    aliases=["Contour:", "Elevation:", "Unit:"],
+                ),
+            ).add_to(fg_major)
+            groups.append(fg_major)
+
+        if draw_style.show_labels and not active_contours.labels_wgs84_gdf.empty:
+            fg_labels = folium.FeatureGroup(name="Contour Labels", show=True)
+            lbl_df = active_contours.labels_wgs84_gdf
+            if len(lbl_df) > 180:
+                lbl_df = lbl_df.iloc[:: max(1, len(lbl_df) // 180)]
+            text_shadow = (
+                f"text-shadow: -1px -1px 0 {draw_style.label_halo_color}, "
+                f"1px -1px 0 {draw_style.label_halo_color}, "
+                f"-1px 1px 0 {draw_style.label_halo_color}, "
+                f"1px 1px 0 {draw_style.label_halo_color};"
+                if draw_style.label_halo
+                else ""
+            )
+            for _, row in lbl_df.iterrows():
+                pt = row.geometry
+                if pt is None or pt.is_empty:
+                    continue
+                rot = -float(row["ANGLE"])
+                txt_html = (
+                    f'<div style="font-family:monospace;font-weight:700;'
+                    f'font-size:{draw_style.label_font_size:.1f}px;'
+                    f'color:{draw_style.label_color};white-space:nowrap;'
+                    f'transform:translate(-50%,-50%) rotate({rot:.1f}deg);'
+                    f'{text_shadow}">{html.escape(str(row["TEXT"]))}</div>'
+                )
+                folium.Marker(
+                    location=[pt.y, pt.x],
+                    icon=folium.DivIcon(html=txt_html, icon_size=(0, 0), icon_anchor=(0, 0)),
+                ).add_to(fg_labels)
+            groups.append(fg_labels)
+
+    return groups
+
+
 # ---------------------------------------------------------------------------
 # Sidebar Controls (QGIS / CAD Toolbox)
 # ---------------------------------------------------------------------------
@@ -303,6 +576,7 @@ with st.sidebar:
     aoi_mode = st.radio(
         "Selection Mode",
         ["Draw on Map", "Center + Size (km)", "Bounding Box (Lat/Lon)", "Upload AOI File"],
+        key="aoi_mode",
         label_visibility="collapsed",
     )
 
@@ -310,23 +584,17 @@ with st.sidebar:
     aoi_parse_error = None
 
     if aoi_mode == "Draw on Map":
-        st.caption("Use the rectangle or polygon tool on the left side of the map canvas.")
+        st.caption("Use the rectangle/polygon tool on the map, or click 'Set 4×4 km Box Here' above the map.")
         if st.session_state["drawn_aoi"] is not None:
             candidate_aoi = st.session_state["drawn_aoi"]
-            if st.button("Clear Drawn Area", use_container_width=True):
-                st.session_state["drawn_aoi"] = None
-                st.session_state["_had_drawings"] = False
-                st.session_state["map_nonce"] += 1
-                st.session_state["active_dem"] = None
-                st.session_state["active_contours"] = None
-                st.rerun()
+            st.button("Clear Selected Area", on_click=_clear_drawn_aoi_cb, use_container_width=True)
         else:
-            st.info("No polygon drawn yet. Or pick a demo site above the map to jump right in.")
+            st.info("No polygon selected yet. Draw on the map, pick a demo site, or enter Lat/Lon.")
 
     elif aoi_mode == "Center + Size (km)":
         c1, c2 = st.columns(2)
-        c_lat = c1.number_input("Center Lat", value=float(st.session_state["map_center"][0]), format="%.5f")
-        c_lon = c2.number_input("Center Lon", value=float(st.session_state["map_center"][1]), format="%.5f")
+        c_lat = c1.number_input("Center Lat (°)", min_value=-85.0, max_value=85.0, format="%.5f", key="sb_center_lat")
+        c_lon = c2.number_input("Center Lon (°)", min_value=-180.0, max_value=180.0, format="%.5f", key="sb_center_lon")
         s1, s2 = st.columns(2)
         w_km = s1.number_input("Width (km)", min_value=0.3, max_value=20.0, value=4.0, step=0.5)
         h_km = s2.number_input("Height (km)", min_value=0.3, max_value=20.0, value=4.0, step=0.5)
@@ -334,18 +602,22 @@ with st.sidebar:
             candidate_aoi = center_box_to_polygon(c_lon, c_lat, w_km, h_km)
         except Exception as exc:
             aoi_parse_error = str(exc)
+        if st.button("🎯 Focus Map on Center", use_container_width=True):
+            _set_map_view(c_lat, c_lon, 12)
 
     elif aoi_mode == "Bounding Box (Lat/Lon)":
         b1, b2 = st.columns(2)
-        min_lat = b1.number_input("Min Lat", value=45.965, format="%.5f")
-        max_lat = b2.number_input("Max Lat", value=46.005, format="%.5f")
+        min_lat = b1.number_input("South Lat (°)", min_value=-85.0, max_value=85.0, value=24.69000, format="%.5f")
+        max_lat = b2.number_input("North Lat (°)", min_value=-85.0, max_value=85.0, value=24.73000, format="%.5f")
         b3, b4 = st.columns(2)
-        min_lon = b3.number_input("Min Lon", value=7.675, format="%.5f")
-        max_lon = b4.number_input("Max Lon", value=7.735, format="%.5f")
+        min_lon = b3.number_input("West Lon (°)", min_value=-180.0, max_value=180.0, value=46.65000, format="%.5f")
+        max_lon = b4.number_input("East Lon (°)", min_value=-180.0, max_value=180.0, value=46.70000, format="%.5f")
         try:
             candidate_aoi = bbox_to_polygon(min_lon, min_lat, max_lon, max_lat)
         except Exception as exc:
             aoi_parse_error = str(exc)
+        if candidate_aoi is not None and st.button("🎯 Focus Map on Box", use_container_width=True):
+            _set_map_view(0.5 * (min_lat + max_lat), 0.5 * (min_lon + max_lon), 12)
 
     else:  # Upload AOI File
         uploaded_aoi = st.file_uploader(
@@ -503,7 +775,6 @@ with st.sidebar:
         label_cad_height=float(label_cad_height),
     )
 
-    # Instant SVG Style Preview inside sidebar
     st.markdown(build_style_swatch_html(style_cfg, dark_bg=True), unsafe_allow_html=True)
 
     # 5. COORDINATE SYSTEM
@@ -553,7 +824,6 @@ if generate_clicked:
         if candidate_aoi is None and not (src_spec.is_upload and use_custom_full_extent):
             raise ValueError("Please define an Area of Interest first.")
 
-        # Resolve CRS
         if candidate_aoi is not None:
             target_epsg, crs_label = resolve_target_crs(candidate_aoi, crs_mode, custom_epsg)
             aoi_wkt_hash = hashlib.md5(candidate_aoi.wkt.encode("utf-8")).hexdigest()[:12]
@@ -572,12 +842,8 @@ if generate_clicked:
             if dem_cache_key in st.session_state["dem_cache"]:
                 dem_res: DEMFetchResult = st.session_state["dem_cache"][dem_cache_key]
             else:
-                from shapely.geometry import box
-
                 fallback_aoi = candidate_aoi if candidate_aoi is not None else box(-1, -1, 1, 1)
                 if candidate_aoi is None and crs_mode == "Auto UTM (Meters)":
-                    # Detect UTM from uploaded GeoTIFF bounds after loading
-                    import rasterio
                     from rasterio.io import MemoryFile
                     from rasterio.warp import transform_bounds
 
@@ -598,7 +864,6 @@ if generate_clicked:
                     custom_tiff_bytes=custom_tiff_bytes,
                     use_custom_full_extent=use_custom_full_extent,
                 )
-                # Keep cache light (last 3 fetched DEMs)
                 if len(st.session_state["dem_cache"]) >= 3:
                     oldest_key = next(iter(st.session_state["dem_cache"]))
                     del st.session_state["dem_cache"][oldest_key]
@@ -610,11 +875,10 @@ if generate_clicked:
             st.session_state["active_style"] = style_cfg
             st.session_state["export_cache"] = {}
             c = dem_res.aoi_wgs84.centroid
-            st.session_state["map_center"] = [c.y, c.x]
+            _set_map_view(c.y, c.x, 12)
     except Exception as exc:
         st.error(f"Generation failed: {exc}")
 
-# Fast style/interval live regeneration if DEM is already loaded and user tweaks styling
 active_dem: DEMFetchResult | None = st.session_state.get("active_dem")
 active_contours: ContourResult | None = st.session_state.get("active_contours")
 
@@ -659,52 +923,100 @@ tab_map, tab_cad, tab_export = st.tabs(
 )
 
 with tab_map:
-    # Quick Location Jump & Demo Site Bar
-    nav1, nav2, nav3 = st.columns([2.6, 0.9, 1.8])
+    # Row 1: City / Place Autocomplete Search & Demo Sites
+    nav1, nav2, nav3 = st.columns([2.5, 0.9, 1.8])
     place_query = nav1.text_input(
-        "Fly to Location or Lat, Lon",
-        placeholder="Search city, mountain, or '45.985, 7.705'...",
+        "Search City or Place",
+        key="place_query_input",
+        placeholder="Type city or place (e.g. Karachi, Riyadh, AlUla) and press Enter...",
         label_visibility="collapsed",
     )
-    if nav2.button("Go to Place", use_container_width=True) and place_query.strip():
-        hit = _geocode_place(place_query)
-        if hit:
-            st.session_state["map_center"] = [hit[0], hit[1]]
-            st.session_state["map_zoom"] = 13
-            st.toast(f"Moved map to: {hit[2][:60]}")
-        else:
-            st.warning("Location not found. Try a broader place name or 'lat, lon'.")
-
-    demo_pick = nav3.selectbox(
+    search_clicked = nav2.button("🔍 Search", use_container_width=True)
+    nav3.selectbox(
         "Demo Sites",
         list(SAMPLE_LOCATIONS.keys()),
+        key="demo_site_select",
+        on_change=_demo_site_cb,
         label_visibility="collapsed",
     )
-    if demo_pick != "Select a demo site..." and SAMPLE_LOCATIONS[demo_pick] is not None:
-        dlon, dlat, dw, dh = SAMPLE_LOCATIONS[demo_pick]
-        demo_poly = center_box_to_polygon(dlon, dlat, dw, dh)
-        if st.session_state.get("_last_demo_pick") != demo_pick:
-            st.session_state["_last_demo_pick"] = demo_pick
-            st.session_state["drawn_aoi"] = demo_poly
-            st.session_state["_had_drawings"] = False
-            st.session_state["map_nonce"] += 1
-            st.session_state["map_center"] = [dlat, dlon]
-            st.session_state["map_zoom"] = 12
-            st.rerun()
 
-    # Map Overlay Display Controls when contours are loaded
+    q_clean = place_query.strip()
+    if (search_clicked and q_clean) or (
+        q_clean and q_clean != st.session_state.get("_last_searched_query", "")
+    ):
+        st.session_state["_last_searched_query"] = q_clean
+        with st.spinner("Searching matching cities & places..."):
+            found = _cached_place_search(q_clean)
+        st.session_state["place_suggestions"] = found
+        if not found:
+            st.warning(f"No locations matched '{q_clean}'. Try another spelling or use Latitude / Longitude below.")
+
+    suggestions = st.session_state.get("place_suggestions") or []
+    if suggestions:
+        st.markdown('<div class="tc-suggest-hdr">📍 Matching Locations — click a suggestion to jump to that city:</div>', unsafe_allow_html=True)
+        cols_per_row = 3
+        for start in range(0, len(suggestions), cols_per_row):
+            chunk = suggestions[start : start + cols_per_row]
+            row_cols = st.columns(cols_per_row)
+            for idx, sug in enumerate(chunk):
+                btn_lbl = f"📍 {sug['label']} ({sug['lat']:.2f}, {sug['lon']:.2f})"
+                row_cols[idx].button(
+                    btn_lbl,
+                    key=f"sug_btn_{start + idx}_{sug['lat']:.4f}_{sug['lon']:.4f}",
+                    on_click=_select_suggestion_cb,
+                    args=(sug,),
+                    use_container_width=True,
+                )
+        st.button("✕ Hide Suggestions", on_click=_dismiss_suggestions_cb)
+
+    # Row 2: Direct Latitude & Longitude Locator Boxes
+    g1, g2, g3, g4, g5 = st.columns([1.2, 1.2, 0.85, 1.15, 1.35])
+    g1.number_input(
+        "Latitude (°)",
+        min_value=-85.0,
+        max_value=85.0,
+        step=0.01,
+        format="%.5f",
+        key="goto_lat",
+    )
+    g2.number_input(
+        "Longitude (°)",
+        min_value=-180.0,
+        max_value=180.0,
+        step=0.01,
+        format="%.5f",
+        key="goto_lon",
+    )
+    g3.selectbox(
+        "Zoom Level",
+        [5, 6, 8, 10, 11, 12, 13, 14, 15],
+        key="goto_zoom",
+    )
+    g4.markdown("<div style='height:27px;'></div>", unsafe_allow_html=True)
+    g4.button("🎯 Go to Lat / Lon", on_click=_fly_to_goto_cb, use_container_width=True)
+    g5.markdown("<div style='height:27px;'></div>", unsafe_allow_html=True)
+    g5.button(
+        "📐 Set 4×4 km AOI Here",
+        on_click=_create_box_at_goto_cb,
+        use_container_width=True,
+        help="Creates a 4 km × 4 km Area of Interest centered on the Latitude and Longitude above.",
+    )
+
+    if st.session_state.get("selected_place_label"):
+        st.caption(f"Active Map Focus: **{st.session_state['selected_place_label']}** — use the layer switcher on the top-right of the map to toggle OpenStreetMap, Satellite, or Topo.")
+
+    # Overlay Controls only when contours exist
     if active_dem is not None and active_contours is not None:
-        oc1, oc2, oc3, oc4 = st.columns([1.4, 1.2, 1.2, 1.2])
-        basemap_default = oc1.selectbox(
-            "Default Basemap",
-            ["Satellite + Streets", "OpenStreetMap", "Satellite Imagery", "Topographic", "Dark CAD Base"],
-            index=0,
-        )
-        show_dem_overlay = oc2.checkbox("DEM Hillshade Tint", value=True)
-        dem_overlay_mode = oc3.selectbox(
+        oc1, oc2, oc3 = st.columns([1.3, 1.3, 1.3])
+        show_dem_overlay = oc1.checkbox("DEM Hillshade Tint", value=True)
+        dem_overlay_mode = oc2.selectbox(
             "Overlay Style", ["Hillshade + Terrain Tint", "Hillshade Only"], label_visibility="collapsed"
         )
-        if oc4.button("🔄 Refresh Styles Only", use_container_width=True, help="Re-apply interval, smoothing, colors & labels without re-downloading DEM"):
+        if oc3.button(
+            "🔄 Refresh Styles Only",
+            use_container_width=True,
+            help="Re-apply interval, smoothing, colors & labels without re-downloading DEM",
+        ):
             try:
                 refreshed = generate_contours(active_dem, style_cfg)
                 st.session_state["active_contours"] = refreshed
@@ -715,193 +1027,30 @@ with tab_map:
             except Exception as exc:
                 st.error(f"Style update failed: {exc}")
     else:
-        basemap_default = st.selectbox(
-            "Default Basemap",
-            ["Satellite + Streets", "OpenStreetMap", "Satellite Imagery", "Topographic", "Dark CAD Base"],
-            index=0,
-        )
         show_dem_overlay = False
         dem_overlay_mode = "Hillshade + Terrain Tint"
 
-    # Build Folium Map
-    fmap = folium.Map(
-        location=st.session_state["map_center"],
-        zoom_start=st.session_state["map_zoom"],
-        tiles=None,
-        control_scale=True,
+    # Build invariant base map + dynamic FeatureGroups (prevents full map reloads!)
+    base_fmap = _build_invariant_base_map()
+    preview_aoi = active_dem.aoi_wgs84 if active_dem is not None else candidate_aoi
+    draw_style: ContourStyleConfig = st.session_state.get("active_style") or style_cfg
+    overlay_groups = _build_overlay_feature_groups(
+        preview_aoi=preview_aoi,
+        active_dem=active_dem,
+        active_contours=active_contours,
+        draw_style=draw_style,
+        show_dem_overlay=show_dem_overlay,
+        dem_overlay_mode=dem_overlay_mode,
     )
 
-    # Basemap Layers (always toggleable via LayerControl)
-    folium.TileLayer(
-        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        attr="Esri World Imagery",
-        name="Satellite Imagery",
-        show=(basemap_default in ("Satellite Imagery", "Satellite + Streets")),
-    ).add_to(fmap)
-
-    folium.TileLayer(
-        tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-        attr="OpenStreetMap contributors",
-        name="OpenStreetMap (Streets)",
-        show=(basemap_default == "OpenStreetMap"),
-    ).add_to(fmap)
-
-    folium.TileLayer(
-        tiles="https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
-        attr="OpenTopoMap (CC-BY-SA)",
-        name="Topographic (OpenTopoMap)",
-        show=(basemap_default == "Topographic"),
-    ).add_to(fmap)
-
-    folium.TileLayer(
-        tiles="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
-        attr="CartoDB Dark Matter",
-        name="Dark CAD Base",
-        show=(basemap_default == "Dark CAD Base"),
-    ).add_to(fmap)
-
-    folium.TileLayer(
-        tiles="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}",
-        attr="Esri Roads & Labels",
-        name="Street & Road Labels Overlay",
-        overlay=True,
-        show=(basemap_default == "Satellite + Streets"),
-    ).add_to(fmap)
-
-    # DEM Hillshade / Terrain Tint Overlay
-    if active_dem is not None and show_dem_overlay:
-        rgba_img, img_bounds = build_dem_overlay_image(active_dem, mode=dem_overlay_mode)
-        folium.raster_layers.ImageOverlay(
-            image=rgba_img,
-            bounds=img_bounds,
-            mercator_project=True,
-            opacity=0.72,
-            name=f"DEM {dem_overlay_mode}",
-            overlay=True,
-            show=True,
-        ).add_to(fmap)
-
-    # Candidate AOI preview polygon
-    preview_aoi = active_dem.aoi_wgs84 if active_dem is not None else candidate_aoi
-    if preview_aoi is not None:
-        folium.GeoJson(
-            mapping(preview_aoi),
-            name="AOI Boundary",
-            style_function=lambda _: {
-                "color": "#22D3EE",
-                "weight": 2.2,
-                "dashArray": "6, 4",
-                "fillColor": "#06B6D4",
-                "fillOpacity": 0.06,
-            },
-        ).add_to(fmap)
-        minx, miny, maxx, maxy = preview_aoi.bounds
-        if active_contours is not None or aoi_mode != "Draw on Map":
-            fmap.fit_bounds([[miny, minx], [maxy, maxx]])
-
-    # Contour Overlays (Major, Minor, Labels)
-    if active_contours is not None:
-        draw_style: ContourStyleConfig = st.session_state.get("active_style") or style_cfg
-        wgs_gdf = active_contours.contours_wgs84_gdf
-
-        minor_wgs = wgs_gdf[wgs_gdf["IS_MAJOR"] == 0]
-        if not minor_wgs.empty:
-            minor_vis = minor_wgs[["ELEV", "TYPE", "LABEL", "UNIT", "geometry"]].copy()
-            if len(minor_vis) > 1500:
-                minor_vis["geometry"] = minor_vis.geometry.simplify(0.00003, preserve_topology=False)
-            minor_dash = "6, 5" if draw_style.minor_line_style == "Dashed" else None
-            folium.GeoJson(
-                minor_vis.__geo_interface__,
-                name="Minor Contours",
-                style_function=lambda _, col=draw_style.minor_color, w=draw_style.minor_width, d=minor_dash: {
-                    "color": col,
-                    "weight": w,
-                    "opacity": 0.85,
-                    "dashArray": d,
-                },
-                tooltip=folium.GeoJsonTooltip(
-                    fields=["TYPE", "LABEL", "UNIT"],
-                    aliases=["Contour:", "Elevation:", "Unit:"],
-                ),
-            ).add_to(fmap)
-
-        major_wgs = wgs_gdf[wgs_gdf["IS_MAJOR"] == 1]
-        if not major_wgs.empty:
-            major_vis = major_wgs[["ELEV", "TYPE", "LABEL", "UNIT", "geometry"]].copy()
-            if len(major_vis) > 1200:
-                major_vis["geometry"] = major_vis.geometry.simplify(0.00003, preserve_topology=False)
-            major_dash = "8, 5" if draw_style.major_line_style == "Dashed" else None
-            folium.GeoJson(
-                major_vis.__geo_interface__,
-                name="Major Contours",
-                style_function=lambda _, col=draw_style.major_color, w=draw_style.major_width, d=major_dash: {
-                    "color": col,
-                    "weight": w,
-                    "opacity": 0.96,
-                    "dashArray": d,
-                },
-                tooltip=folium.GeoJsonTooltip(
-                    fields=["TYPE", "LABEL", "UNIT"],
-                    aliases=["Contour:", "Elevation:", "Unit:"],
-                ),
-            ).add_to(fmap)
-
-        # Render Styled Text Labels on the Map
-        if draw_style.show_labels and not active_contours.labels_wgs84_gdf.empty:
-            lbl_group = folium.FeatureGroup(name="Contour Labels", show=True)
-            lbl_df = active_contours.labels_wgs84_gdf
-            if len(lbl_df) > 180:
-                lbl_df = lbl_df.iloc[:: max(1, len(lbl_df) // 180)]
-            text_shadow = (
-                f"text-shadow: -1px -1px 0 {draw_style.label_halo_color}, "
-                f"1px -1px 0 {draw_style.label_halo_color}, "
-                f"-1px 1px 0 {draw_style.label_halo_color}, "
-                f"1px 1px 0 {draw_style.label_halo_color};"
-                if draw_style.label_halo
-                else ""
-            )
-            for _, row in lbl_df.iterrows():
-                pt = row.geometry
-                if pt is None or pt.is_empty:
-                    continue
-                rot = -float(row["ANGLE"])  # CSS rotation is clockwise
-                txt_html = (
-                    f'<div style="font-family:monospace;font-weight:700;'
-                    f'font-size:{draw_style.label_font_size:.1f}px;'
-                    f'color:{draw_style.label_color};white-space:nowrap;'
-                    f'transform:translate(-50%,-50%) rotate({rot:.1f}deg);'
-                    f'{text_shadow}">{html.escape(str(row["TEXT"]))}</div>'
-                )
-                folium.Marker(
-                    location=[pt.y, pt.x],
-                    icon=folium.DivIcon(html=txt_html, icon_size=(0, 0), icon_anchor=(0, 0)),
-                ).add_to(lbl_group)
-            lbl_group.add_to(fmap)
-
-    if aoi_mode == "Draw on Map":
-        Draw(
-            export=False,
-            position="topleft",
-            draw_options={
-                "polyline": False,
-                "circle": False,
-                "circlemarker": False,
-                "marker": False,
-                "polygon": {"shapeOptions": {"color": "#22D3EE", "weight": 2}},
-                "rectangle": {"shapeOptions": {"color": "#22D3EE", "weight": 2}},
-            },
-            edit_options={"edit": True, "remove": True},
-        ).add_to(fmap)
-
-    MousePosition(position="bottomleft", prefix="Lat / Lon:", num_digits=5).add_to(fmap)
-    MiniMap(toggle_display=True, position="bottomright", minimized=True).add_to(fmap)
-    Fullscreen(position="topright").add_to(fmap)
-    folium.LayerControl(position="topright", collapsed=False).add_to(fmap)
-
     map_out = st_folium(
-        fmap,
+        base_fmap,
         width=None,
         height=560,
+        center=(float(st.session_state["map_center"][0]), float(st.session_state["map_center"][1])),
+        zoom=int(st.session_state["map_zoom"]),
+        feature_group_to_add=overlay_groups if overlay_groups else None,
+        layer_control=folium.LayerControl(position="topright", collapsed=False),
         returned_objects=["last_active_drawing", "all_drawings"],
         key=f"qgis_map_canvas_{st.session_state['map_nonce']}",
     )
@@ -909,24 +1058,22 @@ with tab_map:
     if aoi_mode == "Draw on Map" and map_out:
         all_drawings = map_out.get("all_drawings")
         if all_drawings is not None:
-            if len(all_drawings) == 0 and st.session_state["drawn_aoi"] is not None:
-                # Only clear if user explicitly cleared via Draw toolbar delete
-                if map_out.get("last_active_drawing") is None and st.session_state.get("_had_drawings"):
+            if len(all_drawings) == 0:
+                if st.session_state.get("_last_map_draw_json") is not None:
+                    st.session_state["_last_map_draw_json"] = None
                     st.session_state["drawn_aoi"] = None
-                    st.session_state["_had_drawings"] = False
-            elif len(all_drawings) > 0:
+                    st.rerun()
+            else:
                 latest_feat = all_drawings[-1]
-                try:
-                    new_poly = parse_geojson_feature(latest_feat)
-                    if (
-                        st.session_state["drawn_aoi"] is None
-                        or not new_poly.equals_exact(st.session_state["drawn_aoi"], tolerance=1e-6)
-                    ):
+                feat_json = json.dumps(latest_feat, sort_keys=True)
+                if feat_json != st.session_state.get("_last_map_draw_json"):
+                    try:
+                        new_poly = parse_geojson_feature(latest_feat)
+                        st.session_state["_last_map_draw_json"] = feat_json
                         st.session_state["drawn_aoi"] = new_poly
-                        st.session_state["_had_drawings"] = True
                         st.rerun()
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
     # Terrain & Contour Telemetry KPIs
     if active_dem is not None and active_contours is not None:
@@ -1043,13 +1190,13 @@ with tab_export:
             "GeoPackage `.gpkg`, Esri File Geodatabase `.gdb`, Google Earth `.kmz`, and GeoTIFF exports."
         )
     else:
-        exp_style: ContourStyleConfig = st.session_state.get("active_style") or style_cfg
+        base_exp_style: ContourStyleConfig = st.session_state.get("active_style") or style_cfg
         kmz_clamp = st.radio(
             "Google Earth KMZ Elevation Mode",
             ["Drape on Google Earth Terrain (Clamp to Ground)", "3D Absolute Elevation (Meters)"],
             horizontal=True,
         )
-        exp_style.kmz_clamp_to_ground = kmz_clamp.startswith("Drape")
+        exp_style = replace(base_exp_style, kmz_clamp_to_ground=kmz_clamp.startswith("Drape"))
 
         st.caption(
             f"Export CRS: **EPSG:{active_contours.crs_epsg}** (Vector GIS/CAD & GeoTIFF) • "

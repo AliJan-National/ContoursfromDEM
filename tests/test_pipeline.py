@@ -25,6 +25,7 @@ from src.exporters import (
     export_kmz_bytes,
     export_shapefile_zip_bytes,
 )
+from src.geocoding import PlaceSuggestion, _dedupe_suggestions, _parse_lat_lon, search_place_suggestions
 from src.geometry import (
     bbox_to_polygon,
     center_box_to_polygon,
@@ -253,3 +254,73 @@ def test_previews_and_custom_geotiff_fetch():
     )
     assert fetched.area_km2 > 10.0
     assert fetched.max_elev_m > fetched.min_elev_m
+
+
+def test_geocoding_coordinate_parse_and_suggestions(monkeypatch):
+    assert _parse_lat_lon("24.7136, 46.6753") == pytest.approx((24.7136, 46.6753))
+    assert _parse_lat_lon("24.8608 67.0104") == pytest.approx((24.8608, 67.0104))
+    assert _parse_lat_lon("95.0, 46.0") is None
+    assert _parse_lat_lon("karachi") is None
+
+    coord_hits = search_place_suggestions("24.7136, 46.6753")
+    assert len(coord_hits) == 1
+    assert coord_hits[0].source == "Coordinates"
+
+    class _FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, params=None, headers=None, timeout=6):
+        if "open-meteo" in url:
+            return _FakeResp(
+                200,
+                {
+                    "results": [
+                        {
+                            "name": "Karachi",
+                            "admin1": "Sindh",
+                            "country": "Pakistan",
+                            "latitude": 24.8608,
+                            "longitude": 67.0104,
+                            "feature_code": "PPLA",
+                        }
+                    ]
+                },
+            )
+        return _FakeResp(
+            200,
+            {
+                "candidates": [
+                    {
+                        "address": "Karachi, Sindh",
+                        "location": {"x": 67.0104, "y": 24.8608},
+                        "extent": {"xmin": 66.5, "ymin": 24.4, "xmax": 67.5, "ymax": 25.3},
+                    },
+                    {
+                        "address": "Karachi Cantonment, Sindh, Pakistan",
+                        "location": {"x": 67.049, "y": 24.841},
+                        "extent": {"xmin": 67.01, "ymin": 24.81, "xmax": 67.09, "ymax": 24.88},
+                    },
+                ]
+            },
+        )
+
+    monkeypatch.setattr("src.geocoding.requests.get", _fake_get)
+    hits = search_place_suggestions("karachi", max_results=5)
+    assert len(hits) == 2
+    assert hits[0].label.startswith("Karachi")
+    assert isinstance(hits[0], PlaceSuggestion)
+
+    deduped = _dedupe_suggestions(
+        [
+            PlaceSuggestion("Riyadh, Saudi Arabia", 24.71, 46.67, 11, "Open-Meteo"),
+            PlaceSuggestion("Riyadh, Riyadh Region", 24.712, 46.672, 11, "ArcGIS"),
+        ],
+        limit=5,
+    )
+    assert len(deduped) == 1
+

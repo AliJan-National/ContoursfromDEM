@@ -7,9 +7,10 @@ A **QGIS & AutoCAD-inspired Streamlit web application** that streams free global
 ## Key Features
 
 - **Flexible Area of Interest (0.05 – 100 km²):**
-  - Draw Rectangle or Polygon interactively over **Satellite + Streets**, **OpenStreetMap**, **OpenTopoMap**, or **Dark CAD** basemaps
-  - Search any place name or `lat, lon` coordinates
-  - Define Center + Width/Height (km), explicit Lat/Lon Bounding Box, or upload `.geojson` / `.kml` / `.kmz` / `.gpkg` / zipped `.shp`
+  - Default map opens centered on **Saudi Arabia** with zero-reload basemap switching (**OpenStreetMap**, **Satellite Imagery**, **OpenTopoMap**, and **Dark CAD Base**)
+  - **City / Place Autocomplete Search** — type any city (e.g., *Karachi*, *Riyadh*, *AlUla*) to get clickable location suggestions that jump directly there
+  - **Direct Latitude & Longitude Locator** — fly straight to coordinates or create a centered 4×4 km AOI in one click
+  - Draw Rectangle or Polygon interactively, define Center + Width/Height (km), explicit Lat/Lon Bounding Box, or upload `.geojson` / `.kml` / `.kmz` / `.gpkg` / zipped `.shp`
 - **Free Global & Regional DEM / DSM Models (Keyless):**
   - **Copernicus DEM GLO-30 (30 m DSM)** — ESA / AWS Open Data Cloud-Optimized GeoTIFFs
   - **AWS Terrain Tiles (1–30 m Blended DEM)** — Composite global tiles (blends USGS 3DEP, UK DEFRA, ArcticDEM, EU-DEM, and SRTM)
@@ -55,6 +56,7 @@ The commonly referenced **ALOS PALSAR 12.5 m DEM** is an auxiliary terrain-corre
 │   ├── dem_fetcher.py       # Cloud-native COG/STAC/Tile DEM & hillshade fetchers
 │   ├── contours.py          # 3D contour extraction, smoothing, clipping & labeling
 │   ├── exporters.py         # DXF, Shapefile, GPKG, FileGDB, KMZ, GeoJSON & GeoTIFF writers
+│   ├── geocoding.py         # Multi-provider city autocomplete & coordinate locator
 │   └── preview.py           # Live SVG style swatch, Folium overlays & CAD preview renderer
 └── tests/
     └── test_pipeline.py     # Unit & integration tests for contour extraction & exports
