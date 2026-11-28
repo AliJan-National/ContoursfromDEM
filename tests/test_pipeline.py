@@ -14,9 +14,10 @@ import pytest
 import rasterio
 from rasterio.transform import from_bounds
 
-from src.contours import generate_contours
-from src.dem_fetcher import compute_hillshade, fetch_dem_for_aoi
+from src.contours import generate_contours, suggest_contour_interval
+from src.dem_fetcher import _fill_small_interior_voids, compute_hillshade, fetch_dem_for_aoi
 from src.exporters import (
+    export_complete_bundle_zip_bytes,
     export_dem_geotiff_bytes,
     export_dxf_bytes,
     export_filegdb_zip_bytes,
@@ -38,7 +39,9 @@ from src.models import ContourStyleConfig, DEMFetchResult
 from src.preview import (
     build_dem_overlay_image,
     build_style_swatch_html,
+    compute_terrain_slope_stats,
     render_cad_preview_png,
+    render_elevation_profile_png,
 )
 
 
@@ -156,17 +159,18 @@ def test_all_exporters_roundtrip():
     assert "AOI_BOUNDARY" in doc.layers
     msp = doc.modelspace()
     lwpolylines = list(msp.query("LWPOLYLINE"))
-    texts = list(msp.query("TEXT"))
+    mtexts = list(msp.query("MTEXT"))
     assert len(lwpolylines) >= len(res.contours_gdf)
-    assert len(texts) == len(res.labels_gdf)
+    assert len(mtexts) == len(res.labels_gdf)
 
-    # 2. Shapefile ZIP
-    shp_zip = export_shapefile_zip_bytes(res)
+    # 2. Shapefile ZIP + QGIS .QML
+    shp_zip = export_shapefile_zip_bytes(res, style=style)
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         with zipfile.ZipFile(io.BytesIO(shp_zip)) as zf:
             names = set(zf.namelist())
             assert "contours.shp" in names
+            assert "contours.qml" in names
             assert "contours.prj" in names
             assert "aoi_boundary.shp" in names
             zf.extractall(tmp)
@@ -223,9 +227,23 @@ def test_all_exporters_roundtrip():
         assert arr.dtype == np.uint8
         assert np.max(arr) > 0
 
+    # 8. Complete All-in-One Bundle ZIP
+    bundle_zip = export_complete_bundle_zip_bytes(dem, res, style)
+    with zipfile.ZipFile(io.BytesIO(bundle_zip)) as zf:
+        bnames = set(zf.namelist())
+        assert "EXPORT_SUMMARY.txt" in bnames
+        assert "cad/terracontour_3d.dxf" in bnames
+        assert "gis_shapefile/contours.qml" in bnames
+        assert "gis_geopackage/terracontour.gpkg" in bnames
+        assert "google_earth/terracontour.kmz" in bnames
+        assert "raster/terracontour_dem.tif" in bnames
+
 
 def test_previews_and_custom_geotiff_fetch():
     dem = _make_synthetic_dem()
+    minor_rec, major_rec = suggest_contour_interval(dem.min_elev_m, dem.max_elev_m, "Meters")
+    assert minor_rec >= 1.0 and major_rec >= 4
+
     style = ContourStyleConfig(minor_interval=30.0, major_every=4)
     res = generate_contours(dem, style)
 
@@ -239,8 +257,22 @@ def test_previews_and_custom_geotiff_fetch():
 
     dark_png = render_cad_preview_png(res, style, dark_mode=True)
     light_png = render_cad_preview_png(res, style, dark_mode=False)
+    shaded_png = render_cad_preview_png(res, style, dem=dem, render_mode="Shaded Relief + Contours")
+    prof_png = render_elevation_profile_png(dem, style, dark_mode=True)
     assert dark_png[:8] == b"\x89PNG\r\n\x1a\n"
     assert light_png[:8] == b"\x89PNG\r\n\x1a\n"
+    assert shaded_png[:8] == b"\x89PNG\r\n\x1a\n"
+    assert prof_png[:8] == b"\x89PNG\r\n\x1a\n"
+
+    slope = compute_terrain_slope_stats(dem)
+    assert slope["max_slope_deg"] >= slope["mean_slope_deg"] > 0
+
+    # Void fill test
+    arr_with_hole = dem.elevation.copy()
+    arr_with_hole[50:52, 50:52] = np.nan
+    filled, n_filled = _fill_small_interior_voids(arr_with_hole, max_gap_px=4)
+    assert n_filled == 4
+    assert not np.isnan(filled[50, 50])
 
     # Custom GeoTIFF ingestion
     dem_bytes = export_dem_geotiff_bytes(dem, hillshade=False)

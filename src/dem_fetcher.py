@@ -18,6 +18,7 @@ from rasterio.features import geometry_mask
 from rasterio.io import MemoryFile
 from rasterio.transform import Affine, from_bounds
 from rasterio.warp import calculate_default_transform, reproject
+from scipy.ndimage import distance_transform_edt
 from shapely.geometry.base import BaseGeometry
 
 from src.geometry import geodesic_area_km2, reproject_geometry
@@ -28,6 +29,27 @@ _MAX_OUTPUT_DIM = 1400  # Keeps memory safely below Streamlit Cloud limits
 _WEBMERCATOR_ORIGIN = 20037508.342789244
 _STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
 _OPENTOPO_URL = "https://portal.opentopography.org/API/globaldem"
+
+
+def _fill_small_interior_voids(
+    elevation: np.ndarray, max_gap_px: int = 4
+) -> tuple[np.ndarray, int]:
+    """Interpolate small interior NaN voids up to max_gap_px pixels away from valid data."""
+    invalid = np.isnan(elevation)
+    if not np.any(invalid) or np.all(invalid):
+        return elevation, 0
+
+    dists, indices = distance_transform_edt(
+        invalid, return_distances=True, return_indices=True
+    )
+    fill_mask = invalid & (dists <= float(max_gap_px))
+    filled_count = int(np.sum(fill_mask))
+    if filled_count == 0:
+        return elevation, 0
+
+    out = elevation.copy()
+    out[fill_mask] = elevation[indices[0][fill_mask], indices[1][fill_mask]]
+    return out, filled_count
 
 
 def compute_hillshade(
@@ -581,6 +603,10 @@ def fetch_dem_for_aoi(
             warnings.extend(warn)
         else:
             raise ValueError(f"Unsupported DEM source key: {source_key}")
+
+    elevation, void_filled = _fill_small_interior_voids(elevation, max_gap_px=4)
+    if void_filled > 0:
+        warnings.append(f"Interpolated {void_filled} minor interior nodata pixel(s) for continuous contours.")
 
     # Compute statistics strictly inside the AOI polygon (unpadded)
     inside_mask = ~geometry_mask(

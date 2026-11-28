@@ -14,9 +14,10 @@ from folium.plugins import Draw, Fullscreen, MiniMap, MousePosition
 from shapely.geometry import box, mapping
 from streamlit_folium import st_folium
 
-from src.contours import generate_contours
+from src.contours import generate_contours, suggest_contour_interval
 from src.dem_fetcher import fetch_dem_for_aoi
 from src.exporters import (
+    export_complete_bundle_zip_bytes,
     export_dem_geotiff_bytes,
     export_dxf_bytes,
     export_filegdb_zip_bytes,
@@ -25,7 +26,7 @@ from src.exporters import (
     export_kmz_bytes,
     export_shapefile_zip_bytes,
 )
-from src.geocoding import PlaceSuggestion, search_place_suggestions
+from src.geocoding import search_place_suggestions
 from src.geometry import (
     bbox_to_polygon,
     center_box_to_polygon,
@@ -39,7 +40,9 @@ from src.models import DEM_SOURCES, ContourResult, ContourStyleConfig, DEMFetchR
 from src.preview import (
     build_dem_overlay_image,
     build_style_swatch_html,
+    compute_terrain_slope_stats,
     render_cad_preview_png,
+    render_elevation_profile_png,
 )
 
 st.set_page_config(
@@ -56,30 +59,30 @@ st.markdown(
     """
 <style>
 .block-container {
-    padding-top: 1.05rem;
-    padding-bottom: 1.5rem;
-    padding-left: 1.4rem;
-    padding-right: 1.4rem;
+    padding-top: 0.95rem;
+    padding-bottom: 1.4rem;
+    padding-left: 1.35rem;
+    padding-right: 1.35rem;
 }
 [data-testid="stSidebar"] {
-    background: linear-gradient(180deg, #0D1526 0%, #090F1D 100%);
+    background: linear-gradient(180deg, #0C1425 0%, #080E1B 100%);
     border-right: 1px solid #1E293B;
 }
 [data-testid="stSidebar"] .block-container {
-    padding-top: 0.9rem;
+    padding-top: 0.8rem;
 }
 .tc-banner {
-    background: linear-gradient(135deg, #0F172A 0%, #162238 55%, #0D2638 100%);
+    background: linear-gradient(135deg, #0F172A 0%, #15233B 55%, #0C2A3E 100%);
     border: 1px solid #1E3A5F;
     border-radius: 12px;
     padding: 13px 18px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
     gap: 12px;
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.38);
 }
 .tc-title {
     font-size: 1.32rem;
@@ -89,7 +92,7 @@ st.markdown(
     margin: 0;
 }
 .tc-subtitle {
-    font-size: 0.83rem;
+    font-size: 0.82rem;
     color: #94A3B8;
     margin: 2px 0 0 0;
 }
@@ -99,72 +102,93 @@ st.markdown(
     gap: 8px;
 }
 .tc-badge {
-    background: rgba(6, 182, 212, 0.12);
-    border: 1px solid rgba(6, 182, 212, 0.35);
+    background: rgba(6, 182, 212, 0.13);
+    border: 1px solid rgba(6, 182, 212, 0.38);
     color: #67E8F9;
     border-radius: 999px;
     padding: 4px 11px;
-    font-size: 0.76rem;
+    font-size: 0.75rem;
     font-weight: 600;
 }
 .tc-badge-amber {
-    background: rgba(245, 158, 11, 0.12);
-    border: 1px solid rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.13);
+    border: 1px solid rgba(245, 158, 11, 0.38);
     color: #FCD34D;
 }
 .tc-source-card {
-    background: #131E33;
+    background: #121D33;
     border: 1px solid #24344D;
     border-left: 3px solid #06B6D4;
     border-radius: 8px;
-    padding: 9px 11px;
-    margin: 6px 0 10px 0;
-    font-size: 0.78rem;
+    padding: 8px 10px;
+    margin: 5px 0 8px 0;
+    font-size: 0.77rem;
     color: #CBD5E1;
-    line-height: 1.4;
+    line-height: 1.38;
+}
+.tc-status-strip {
+    background: #101A2F;
+    border: 1px solid #1E293B;
+    border-radius: 8px;
+    padding: 7px 12px;
+    margin: 4px 0 8px 0;
+    font-size: 0.80rem;
+    color: #CBD5E1;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
 }
 .tc-kpi {
-    background: #111A2E;
+    background: linear-gradient(180deg, #121C32 0%, #0E1629 100%);
     border: 1px solid #1E293B;
     border-radius: 10px;
-    padding: 10px 14px;
+    padding: 10px 13px;
 }
 .tc-kpi-label {
-    font-size: 0.72rem;
+    font-size: 0.71rem;
     color: #94A3B8;
     text-transform: uppercase;
     letter-spacing: 0.05em;
 }
 .tc-kpi-val {
-    font-size: 1.12rem;
+    font-size: 1.08rem;
     font-weight: 700;
     color: #F8FAFC;
     margin-top: 2px;
+}
+.tc-bundle-card {
+    background: linear-gradient(135deg, #0E223A 0%, #112A3E 100%);
+    border: 1px solid #0891B2;
+    border-radius: 12px;
+    padding: 14px 18px;
+    margin-bottom: 14px;
 }
 .tc-export-card {
     background: #111A2E;
     border: 1px solid #1E293B;
     border-radius: 10px;
-    padding: 14px 16px;
-    margin-bottom: 10px;
+    padding: 13px 15px;
+    margin-bottom: 8px;
 }
 .tc-export-title {
-    font-size: 0.98rem;
+    font-size: 0.96rem;
     font-weight: 700;
     color: #F8FAFC;
 }
 .tc-export-desc {
-    font-size: 0.80rem;
+    font-size: 0.79rem;
     color: #94A3B8;
-    margin: 4px 0 8px 0;
+    margin: 4px 0 6px 0;
 }
 .tc-sidebar-section {
-    font-size: 0.76rem;
+    font-size: 0.74rem;
     font-weight: 700;
     color: #38BDF8;
     text-transform: uppercase;
     letter-spacing: 0.07em;
-    margin: 10px 0 4px 0;
+    margin: 9px 0 4px 0;
 }
 .tc-suggest-hdr {
     font-size: 0.78rem;
@@ -188,6 +212,14 @@ _DEFAULT_KSA_CENTER = [24.20000, 45.00000]
 _DEFAULT_KSA_ZOOM = 6
 _DEFAULT_RIYADH_LAT = 24.71360
 _DEFAULT_RIYADH_LON = 46.67530
+
+_BOX_SIZE_OPTIONS = {
+    "2×2 km (4 km²)": 2.0,
+    "4×4 km (16 km²)": 4.0,
+    "6×6 km (36 km²)": 6.0,
+    "8×8 km (64 km²)": 8.0,
+    "10×10 km (100 km²)": 10.0,
+}
 
 STYLE_PRESETS = {
     "Cyber Survey (Amber + Cyan)": {
@@ -250,10 +282,11 @@ def _init_session_state() -> None:
         "place_query_input": "",
         "_last_searched_query": "",
         "place_suggestions": [],
-        "selected_place_label": "",
+        "selected_place_label": "Saudi Arabia (Default View)",
         "goto_lat": _DEFAULT_RIYADH_LAT,
         "goto_lon": _DEFAULT_RIYADH_LON,
         "goto_zoom": 12,
+        "goto_box_size": "4×4 km (16 km²)",
         "sb_center_lat": _DEFAULT_RIYADH_LAT,
         "sb_center_lon": _DEFAULT_RIYADH_LON,
         "aoi_mode": "Draw on Map",
@@ -264,6 +297,15 @@ def _init_session_state() -> None:
 
 
 _init_session_state()
+
+
+def _fmt_size(raw_bytes: bytes | None) -> str:
+    if not raw_bytes:
+        return ""
+    kb = len(raw_bytes) / 1024.0
+    if kb >= 1024.0:
+        return f" ({kb / 1024.0:.2f} MB)"
+    return f" ({kb:.0f} KB)"
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -282,7 +324,6 @@ def _set_map_view(lat: float, lon: float, zoom: int) -> None:
 
 
 def _select_suggestion_cb(sug: dict) -> None:
-    """Callback when user clicks a city/place suggestion pill."""
     lat = float(sug["lat"])
     lon = float(sug["lon"])
     zoom = int(sug["zoom"])
@@ -313,13 +354,17 @@ def _fly_to_goto_cb() -> None:
 def _create_box_at_goto_cb() -> None:
     lat = float(st.session_state["goto_lat"])
     lon = float(st.session_state["goto_lon"])
-    poly = center_box_to_polygon(lon, lat, 4.0, 4.0)
+    size_km = _BOX_SIZE_OPTIONS.get(st.session_state.get("goto_box_size", "4×4 km (16 km²)"), 4.0)
+    poly = center_box_to_polygon(lon, lat, size_km, size_km)
     st.session_state["drawn_aoi"] = poly
     st.session_state["aoi_mode"] = "Draw on Map"
     st.session_state["sb_center_lat"] = round(lat, 5)
     st.session_state["sb_center_lon"] = round(lon, 5)
-    _set_map_view(lat, lon, 12)
-    st.session_state["selected_place_label"] = f"4×4 km AOI at ({lat:.5f}, {lon:.5f})"
+    zoom = 13 if size_km <= 2.0 else (12 if size_km <= 6.0 else 11)
+    _set_map_view(lat, lon, zoom)
+    st.session_state["selected_place_label"] = (
+        f"{size_km:g}×{size_km:g} km AOI at ({lat:.5f}, {lon:.5f})"
+    )
 
 
 def _demo_site_cb() -> None:
@@ -376,23 +421,23 @@ def _build_invariant_base_map() -> folium.Map:
         control_scale=True,
     )
 
-    tl_osm = folium.TileLayer(
-        tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-        attr="OpenStreetMap contributors",
-        name="OpenStreetMap (Streets)",
-        show=True,
-    )
-    tl_osm._id = "osm_streets"
-    tl_osm.add_to(fmap)
-
     tl_sat = folium.TileLayer(
         tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
         attr="Esri World Imagery",
         name="Satellite Imagery",
-        show=False,
+        show=True,
     )
     tl_sat._id = "esri_sat"
     tl_sat.add_to(fmap)
+
+    tl_osm = folium.TileLayer(
+        tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+        attr="OpenStreetMap contributors",
+        name="OpenStreetMap (Streets)",
+        show=False,
+    )
+    tl_osm._id = "osm_streets"
+    tl_osm.add_to(fmap)
 
     tl_topo = folium.TileLayer(
         tiles="https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
@@ -412,12 +457,22 @@ def _build_invariant_base_map() -> folium.Map:
     tl_dark._id = "carto_dark"
     tl_dark.add_to(fmap)
 
+    tl_places = folium.TileLayer(
+        tiles="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri City & Country Labels",
+        name="City & Place Labels",
+        overlay=True,
+        show=True,
+    )
+    tl_places._id = "esri_places"
+    tl_places.add_to(fmap)
+
     tl_roads = folium.TileLayer(
         tiles="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}",
-        attr="Esri Roads & Labels",
-        name="Street & Road Labels Overlay",
+        attr="Esri Roads Overlay",
+        name="Street & Road Lines",
         overlay=True,
-        show=False,
+        show=True,
     )
     tl_roads._id = "esri_roads"
     tl_roads.add_to(fmap)
@@ -566,7 +621,7 @@ def _build_overlay_feature_groups(
 
 
 # ---------------------------------------------------------------------------
-# Sidebar Controls (QGIS / CAD Toolbox)
+# Sidebar Controls (Clean, Scannable GIS & CAD Toolbox)
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("## 🧭 GIS & CAD Toolbox")
@@ -584,12 +639,11 @@ with st.sidebar:
     aoi_parse_error = None
 
     if aoi_mode == "Draw on Map":
-        st.caption("Use the rectangle/polygon tool on the map, or click 'Set 4×4 km Box Here' above the map.")
         if st.session_state["drawn_aoi"] is not None:
             candidate_aoi = st.session_state["drawn_aoi"]
             st.button("Clear Selected Area", on_click=_clear_drawn_aoi_cb, use_container_width=True)
         else:
-            st.info("No polygon selected yet. Draw on the map, pick a demo site, or enter Lat/Lon.")
+            st.caption("Draw a box/polygon on the map, pick a demo site, or click **Set AOI Here**.")
 
     elif aoi_mode == "Center + Size (km)":
         c1, c2 = st.columns(2)
@@ -619,7 +673,7 @@ with st.sidebar:
         if candidate_aoi is not None and st.button("🎯 Focus Map on Box", use_container_width=True):
             _set_map_view(0.5 * (min_lat + max_lat), 0.5 * (min_lon + max_lon), 12)
 
-    else:  # Upload AOI File
+    else:
         uploaded_aoi = st.file_uploader(
             "Upload GeoJSON, KML, KMZ, GPKG, or Zipped Shapefile (.zip)",
             type=["geojson", "json", "kml", "kmz", "gpkg", "zip"],
@@ -643,8 +697,7 @@ with st.sidebar:
     st.markdown(
         f"""<div class="tc-source-card">
         <b>Type:</b> {html.escape(src_spec.model_type)}<br>
-        <b>Resolution:</b> {html.escape(src_spec.resolution_label)} &bull; <b>Coverage:</b> {html.escape(src_spec.coverage)}<br>
-        <span style="color:#94A3B8;">{html.escape(src_spec.description)}</span>
+        <b>Resolution:</b> {html.escape(src_spec.resolution_label)} &bull; <b>Coverage:</b> {html.escape(src_spec.coverage)}
         </div>""",
         unsafe_allow_html=True,
     )
@@ -686,30 +739,43 @@ with st.sidebar:
     # 3. CONTOURS & SMOOTHING
     st.markdown('<div class="tc-sidebar-section">3. Contours & Terrain Smoothing</div>', unsafe_allow_html=True)
     u_col1, u_col2 = st.columns(2)
-    units = u_col1.selectbox("Elevation Units", ["Meters", "Feet"])
-    minor_interval = u_col2.number_input(
-        f"Minor Interval ({'m' if units == 'Meters' else 'ft'})",
-        min_value=0.25,
-        max_value=500.0,
-        value=5.0 if units == "Meters" else 10.0,
-        step=0.5,
-    )
-    m_col1, m_col2 = st.columns(2)
-    major_every = m_col1.number_input("Major Every Nth", min_value=2, max_value=20, value=5, step=1)
-    smoothing_choice = m_col2.selectbox("Smoothing", ["Yes", "No"], index=0)
+    units = u_col1.selectbox("Units", ["Meters", "Feet"])
+    interval_mode = u_col2.selectbox("Interval Mode", ["Auto (Best Fit)", "Custom"])
 
-    smoothing_enabled = smoothing_choice == "Yes"
-    smoothing_strength = "Light"
-    if smoothing_enabled:
-        smoothing_strength = st.select_slider(
-            "Smoothing Strength",
-            options=["Light", "Medium", "Strong"],
-            value="Light",
-            help="Smooths 30 m pixel stair-stepping into clean CAD curves.",
+    if interval_mode == "Auto (Best Fit)":
+        active_dem_cur: DEMFetchResult | None = st.session_state.get("active_dem")
+        if active_dem_cur is not None:
+            minor_interval, major_every = suggest_contour_interval(
+                active_dem_cur.min_elev_m, active_dem_cur.max_elev_m, units  # type: ignore[arg-type]
+            )
+        else:
+            minor_interval = 5.0 if units == "Meters" else 10.0
+            major_every = 5
+        st.caption(
+            f"Auto-fit picks ideal spacing from terrain relief (current: **{minor_interval:g}** / **{minor_interval * major_every:g} {'m' if units == 'Meters' else 'ft'}**)"
         )
-    st.caption(
-        f"Major Index Contour every **{minor_interval * major_every:g} {'m' if units == 'Meters' else 'ft'}**"
-    )
+    else:
+        ic1, ic2 = st.columns(2)
+        minor_interval = ic1.number_input(
+            f"Minor ({'m' if units == 'Meters' else 'ft'})",
+            min_value=0.25,
+            max_value=500.0,
+            value=5.0 if units == "Meters" else 10.0,
+            step=0.5,
+        )
+        major_every = ic2.number_input("Major Every", min_value=2, max_value=20, value=5, step=1)
+        st.caption(
+            f"Major Index Contour every **{minor_interval * major_every:g} {'m' if units == 'Meters' else 'ft'}**"
+        )
+
+    sm1, sm2 = st.columns(2)
+    smoothing_choice = sm1.selectbox("Smoothing", ["Yes", "No"], index=0)
+    smoothing_enabled = smoothing_choice == "Yes"
+    if smoothing_enabled:
+        smoothing_strength = sm2.selectbox("Strength", ["Light", "Medium", "Strong"], index=0)
+    else:
+        smoothing_strength = "Light"
+        sm2.caption("Raw DEM grid")
 
     # 4. LINE & LABEL STYLING + LIVE PREVIEW
     st.markdown('<div class="tc-sidebar-section">4. Line & Label Styling</div>', unsafe_allow_html=True)
@@ -725,36 +791,43 @@ with st.sidebar:
             for pk, pv in preset_vals.items():
                 st.session_state[pk] = pv
 
-    with st.expander("Line Colors, Weights & Styles", expanded=True):
-        lc1, lc2 = st.columns(2)
-        major_color = lc1.color_picker("Major Color", key="major_color")
-        minor_color = lc2.color_picker("Minor Color", key="minor_color")
+    sc1, sc2, sc3 = st.columns(3)
+    major_color = sc1.color_picker("Major", key="major_color")
+    minor_color = sc2.color_picker("Minor", key="minor_color")
+    label_color = sc3.color_picker("Label", key="label_color")
 
-        lw1, lw2 = st.columns(2)
-        major_width = lw1.slider("Major Width", 1.0, 5.0, 2.2, 0.2)
-        minor_width = lw2.slider("Minor Width", 0.5, 3.0, 1.0, 0.1)
+    sw1, sw2, sw3 = st.columns(3)
+    major_width = sw1.slider("Maj W", 1.0, 5.0, 2.2, 0.2)
+    minor_width = sw2.slider("Min W", 0.5, 3.0, 1.0, 0.1)
+    show_labels = sw3.selectbox("Labels", ["Yes", "No"], index=0) == "Yes"
 
+    with st.expander("⚙️ Advanced Line, Label & Noise Filters", expanded=False):
         ls1, ls2 = st.columns(2)
         major_line_style = ls1.selectbox("Major Pattern", ["Solid", "Dashed"], index=0)
         minor_line_style = ls2.selectbox("Minor Pattern", ["Solid", "Dashed"], index=0)
-
-    with st.expander("Contour Text & Label Styling", expanded=True):
-        show_labels = st.selectbox("Contour Elevation Labels", ["Yes", "No"], index=0) == "Yes"
-        lbl1, lbl2 = st.columns(2)
-        label_color = lbl1.color_picker("Text Color", key="label_color")
-        label_halo_color = lbl2.color_picker("Halo Color", key="label_halo_color")
 
         lf1, lf2 = st.columns(2)
         label_font_size = lf1.slider("Preview Font Size", 7.0, 15.0, 9.5, 0.5)
         label_cad_height = lf2.number_input("CAD Text Height (m)", 1.0, 100.0, 10.0, 1.0)
 
         lh1, lh2 = st.columns(2)
-        label_halo = lh1.checkbox("Text Halo Outline", value=True)
-        label_include_unit = lh2.checkbox("Show Unit (m/ft)", value=False)
+        label_halo = lh1.checkbox("Text Halo / CAD Mask", value=True)
+        label_halo_color = lh2.color_picker("Halo Color", key="label_halo_color")
+
+        lu1, lu2 = st.columns(2)
+        label_include_unit = lu1.checkbox("Unit Suffix (m/ft)", value=False)
+        min_contour_length_m = lu2.number_input(
+            "Noise Loop Filter (m)",
+            min_value=0.0,
+            max_value=500.0,
+            value=60.0 if smoothing_enabled else 0.0,
+            step=20.0,
+            help="Removes tiny closed noise loops shorter than this length.",
+        )
         label_spacing_m = st.slider("Label Spacing (m)", 120, 1500, 420, 30)
 
     style_cfg = ContourStyleConfig(
-        units=units,
+        units=units,  # type: ignore[arg-type]
         minor_interval=float(minor_interval),
         major_every=int(major_every),
         smoothing_enabled=smoothing_enabled,
@@ -773,6 +846,7 @@ with st.sidebar:
         label_spacing_m=float(label_spacing_m),
         label_include_unit=bool(label_include_unit),
         label_cad_height=float(label_cad_height),
+        min_contour_length_m=float(min_contour_length_m),
     )
 
     st.markdown(build_style_swatch_html(style_cfg, dark_bg=True), unsafe_allow_html=True)
@@ -788,7 +862,6 @@ with st.sidebar:
     if crs_mode == "Custom EPSG":
         custom_epsg = int(st.number_input("EPSG Code", min_value=2000, max_value=99999, value=3857, step=1))
 
-    # Validation readout
     aoi_valid = False
     area_km2 = 0.0
     aoi_msg = "Select or draw an Area of Interest (0.05 – 100 km²)."
@@ -800,15 +873,6 @@ with st.sidebar:
         aoi_valid = True
         aoi_msg = "Using full extent of uploaded GeoTIFF."
 
-    if aoi_parse_error:
-        st.error(aoi_msg)
-    elif candidate_aoi is not None:
-        if aoi_valid:
-            utm_guess = detect_utm_epsg(candidate_aoi.centroid.x, candidate_aoi.centroid.y)
-            st.success(f"{aoi_msg} • Auto UTM: EPSG:{utm_guess}")
-        else:
-            st.warning(aoi_msg)
-
     generate_clicked = st.button(
         "⚡ Generate Contours",
         type="primary",
@@ -817,7 +881,7 @@ with st.sidebar:
     )
 
 # ---------------------------------------------------------------------------
-# Handle Generation Action (with smart DEM caching)
+# Handle Generation Action (with smart DEM caching + Auto Interval)
 # ---------------------------------------------------------------------------
 if generate_clicked:
     try:
@@ -869,10 +933,19 @@ if generate_clicked:
                     del st.session_state["dem_cache"][oldest_key]
                 st.session_state["dem_cache"][dem_cache_key] = dem_res
 
-            contour_res = generate_contours(dem_res, style_cfg)
+            effective_style = style_cfg
+            if interval_mode == "Auto (Best Fit)":
+                auto_minor, auto_major_every = suggest_contour_interval(
+                    dem_res.min_elev_m, dem_res.max_elev_m, units  # type: ignore[arg-type]
+                )
+                effective_style = replace(
+                    style_cfg, minor_interval=auto_minor, major_every=auto_major_every
+                )
+
+            contour_res = generate_contours(dem_res, effective_style)
             st.session_state["active_dem"] = dem_res
             st.session_state["active_contours"] = contour_res
-            st.session_state["active_style"] = style_cfg
+            st.session_state["active_style"] = effective_style
             st.session_state["export_cache"] = {}
             c = dem_res.aoi_wgs84.centroid
             _set_map_view(c.y, c.x, 12)
@@ -902,7 +975,7 @@ st.markdown(
 <div class="tc-banner">
   <div>
     <div class="tc-title">🗻 TerraContour Studio</div>
-    <div class="tc-subtitle">QGIS &amp; AutoCAD Terrain Contour Generator &bull; Global Free DEM / DSM Models</div>
+    <div class="tc-subtitle">QGIS &amp; AutoCAD Terrain Contour Workstation &bull; Global Free DEM / DSM Models</div>
   </div>
   <div class="tc-badges">
     <span class="tc-badge">Model: {html.escape(src_spec.name.split('(')[0].strip())}</span>
@@ -916,15 +989,19 @@ st.markdown(
 )
 
 # ---------------------------------------------------------------------------
-# Main Tabs (QGIS Map Canvas | CAD Vector Preview | Export Center)
+# Main Tabs (QGIS Map Canvas | CAD & Terrain Analysis | Export Center)
 # ---------------------------------------------------------------------------
 tab_map, tab_cad, tab_export = st.tabs(
-    ["🗺️ QGIS Map Canvas (OSM & Satellite)", "📐 CAD / Vector Preview", "📦 Export Center (CAD & GIS)"]
+    [
+        "🗺️ QGIS Map Canvas (Satellite & OSM)",
+        "📐 CAD Preview & Terrain Analysis",
+        "📦 Export Center (CAD & GIS)",
+    ]
 )
 
 with tab_map:
     # Row 1: City / Place Autocomplete Search & Demo Sites
-    nav1, nav2, nav3 = st.columns([2.5, 0.9, 1.8])
+    nav1, nav2, nav3 = st.columns([2.6, 0.9, 1.8])
     place_query = nav1.text_input(
         "Search City or Place",
         key="place_query_input",
@@ -953,7 +1030,10 @@ with tab_map:
 
     suggestions = st.session_state.get("place_suggestions") or []
     if suggestions:
-        st.markdown('<div class="tc-suggest-hdr">📍 Matching Locations — click a suggestion to jump to that city:</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="tc-suggest-hdr">📍 Matching Locations — click a suggestion to jump straight there:</div>',
+            unsafe_allow_html=True,
+        )
         cols_per_row = 3
         for start in range(0, len(suggestions), cols_per_row):
             chunk = suggestions[start : start + cols_per_row]
@@ -969,58 +1049,61 @@ with tab_map:
                 )
         st.button("✕ Hide Suggestions", on_click=_dismiss_suggestions_cb)
 
-    # Row 2: Direct Latitude & Longitude Locator Boxes
-    g1, g2, g3, g4, g5 = st.columns([1.2, 1.2, 0.85, 1.15, 1.35])
-    g1.number_input(
-        "Latitude (°)",
-        min_value=-85.0,
-        max_value=85.0,
-        step=0.01,
-        format="%.5f",
-        key="goto_lat",
-    )
-    g2.number_input(
-        "Longitude (°)",
-        min_value=-180.0,
-        max_value=180.0,
-        step=0.01,
-        format="%.5f",
-        key="goto_lon",
-    )
-    g3.selectbox(
-        "Zoom Level",
-        [5, 6, 8, 10, 11, 12, 13, 14, 15],
-        key="goto_zoom",
-    )
-    g4.markdown("<div style='height:27px;'></div>", unsafe_allow_html=True)
-    g4.button("🎯 Go to Lat / Lon", on_click=_fly_to_goto_cb, use_container_width=True)
+    # Row 2: Direct Latitude & Longitude Locator + Quick AOI Box Size
+    g1, g2, g3, g4, g5, g6 = st.columns([1.05, 1.05, 0.72, 1.15, 1.05, 1.15])
+    g1.number_input("Latitude (°)", min_value=-85.0, max_value=85.0, step=0.01, format="%.5f", key="goto_lat")
+    g2.number_input("Longitude (°)", min_value=-180.0, max_value=180.0, step=0.01, format="%.5f", key="goto_lon")
+    g3.selectbox("Zoom", [5, 6, 8, 10, 11, 12, 13, 14, 15], key="goto_zoom")
+    g4.selectbox("Quick AOI Size", list(_BOX_SIZE_OPTIONS.keys()), key="goto_box_size")
     g5.markdown("<div style='height:27px;'></div>", unsafe_allow_html=True)
-    g5.button(
-        "📐 Set 4×4 km AOI Here",
+    g5.button("🎯 Go to Lat/Lon", on_click=_fly_to_goto_cb, use_container_width=True)
+    g6.markdown("<div style='height:27px;'></div>", unsafe_allow_html=True)
+    g6.button(
+        "📐 Set AOI Here",
         on_click=_create_box_at_goto_cb,
         use_container_width=True,
-        help="Creates a 4 km × 4 km Area of Interest centered on the Latitude and Longitude above.",
+        help="Creates an Area of Interest of the selected size centered on Latitude & Longitude.",
     )
 
-    if st.session_state.get("selected_place_label"):
-        st.caption(f"Active Map Focus: **{st.session_state['selected_place_label']}** — use the layer switcher on the top-right of the map to toggle OpenStreetMap, Satellite, or Topo.")
+    # Compact AOI & Basemap Status Strip
+    utm_txt = (
+        f"EPSG:{detect_utm_epsg(candidate_aoi.centroid.x, candidate_aoi.centroid.y)}"
+        if candidate_aoi is not None
+        else "Auto UTM"
+    )
+    aoi_status_html = (
+        f"<span style='color:#34D399;font-weight:600;'>✅ {html.escape(aoi_msg)} &bull; {utm_txt}</span>"
+        if aoi_valid
+        else f"<span style='color:#FBBF24;font-weight:600;'>⚠️ {html.escape(aoi_msg)}</span>"
+    )
+    focus_txt = html.escape(st.session_state.get("selected_place_label", ""))
+    st.markdown(
+        f'<div class="tc-status-strip"><span>{aoi_status_html}</span>'
+        f'<span style="color:#94A3B8;">Map Focus: <b style="color:#E2E8F0;">{focus_txt}</b> &bull; Switch Satellite / OSM top-right</span></div>',
+        unsafe_allow_html=True,
+    )
 
-    # Overlay Controls only when contours exist
     if active_dem is not None and active_contours is not None:
-        oc1, oc2, oc3 = st.columns([1.3, 1.3, 1.3])
+        oc1, oc2, oc3 = st.columns([1.2, 1.3, 1.3])
         show_dem_overlay = oc1.checkbox("DEM Hillshade Tint", value=True)
         dem_overlay_mode = oc2.selectbox(
             "Overlay Style", ["Hillshade + Terrain Tint", "Hillshade Only"], label_visibility="collapsed"
         )
         if oc3.button(
-            "🔄 Refresh Styles Only",
+            "🔄 Refresh Styles & Interval",
             use_container_width=True,
             help="Re-apply interval, smoothing, colors & labels without re-downloading DEM",
         ):
             try:
-                refreshed = generate_contours(active_dem, style_cfg)
+                eff_style = style_cfg
+                if interval_mode == "Auto (Best Fit)":
+                    am, ame = suggest_contour_interval(
+                        active_dem.min_elev_m, active_dem.max_elev_m, units  # type: ignore[arg-type]
+                    )
+                    eff_style = replace(style_cfg, minor_interval=am, major_every=ame)
+                refreshed = generate_contours(active_dem, eff_style)
                 st.session_state["active_contours"] = refreshed
-                st.session_state["active_style"] = style_cfg
+                st.session_state["active_style"] = eff_style
                 st.session_state["export_cache"] = {}
                 active_contours = refreshed
                 st.toast("Contours & labels updated in place!")
@@ -1030,7 +1113,7 @@ with tab_map:
         show_dem_overlay = False
         dem_overlay_mode = "Hillshade + Terrain Tint"
 
-    # Build invariant base map + dynamic FeatureGroups (prevents full map reloads!)
+    # Invariant Base Map + Dynamic Overlays (prevents tile reload on widget edits!)
     base_fmap = _build_invariant_base_map()
     preview_aoi = active_dem.aoi_wgs84 if active_dem is not None else candidate_aoi
     draw_style: ContourStyleConfig = st.session_state.get("active_style") or style_cfg
@@ -1075,7 +1158,6 @@ with tab_map:
                     except Exception:
                         pass
 
-    # Terrain & Contour Telemetry KPIs
     if active_dem is not None and active_contours is not None:
         unit_short = "m" if active_contours.units == "Meters" else "ft"
         k1, k2, k3, k4, k5 = st.columns(5)
@@ -1090,13 +1172,13 @@ with tab_map:
             unsafe_allow_html=True,
         )
         k3.markdown(
-            f'<div class="tc-kpi"><div class="tc-kpi-label">Major / Minor Lines</div>'
-            f'<div class="tc-kpi-val">{active_contours.major_count} / {active_contours.minor_count}</div></div>',
+            f'<div class="tc-kpi"><div class="tc-kpi-label">Intervals (Min / Maj)</div>'
+            f'<div class="tc-kpi-val">{active_contours.minor_interval:g} / {active_contours.major_interval:g} {unit_short}</div></div>',
             unsafe_allow_html=True,
         )
         k4.markdown(
-            f'<div class="tc-kpi"><div class="tc-kpi-label">Total Contour Length</div>'
-            f'<div class="tc-kpi-val">{active_contours.total_length_km:.1f} km</div></div>',
+            f'<div class="tc-kpi"><div class="tc-kpi-label">Major / Minor Lines</div>'
+            f'<div class="tc-kpi-val">{active_contours.major_count} / {active_contours.minor_count} ({active_contours.total_length_km:.1f} km)</div></div>',
             unsafe_allow_html=True,
         )
         k5.markdown(
@@ -1110,35 +1192,73 @@ with tab_map:
                 st.info(w)
 
 with tab_cad:
-    if active_contours is None:
+    if active_dem is None or active_contours is None:
         st.info(
-            "Draw or define an Area of Interest in the sidebar and click **Generate Contours** "
-            "to inspect the CAD / Vector preview and layer table."
+            "Select an Area of Interest and click **⚡ Generate Contours** to inspect the CAD preview, "
+            "shaded relief map, slope analytics, and terrain cross-section profiles."
         )
     else:
-        cad_top1, cad_top2 = st.columns([2, 1])
+        cad_top1, cad_top2 = st.columns([2.4, 1.0])
         cad_theme = cad_top1.radio(
-            "CAD Preview Canvas",
-            ["Dark AutoCAD Model-Space", "Light Paper Print Layout"],
+            "Vector Render Mode",
+            ["Dark AutoCAD Model-Space", "Shaded Relief + Contours", "Light Paper Print Layout"],
             horizontal=True,
         )
-        if cad_top2.button("🎨 Update Preview With Current Styles", use_container_width=True):
+        if cad_top2.button("🎨 Apply Current Styles", use_container_width=True):
             try:
-                refreshed = generate_contours(active_dem, style_cfg)
+                eff_style = style_cfg
+                if interval_mode == "Auto (Best Fit)":
+                    am, ame = suggest_contour_interval(
+                        active_dem.min_elev_m, active_dem.max_elev_m, units  # type: ignore[arg-type]
+                    )
+                    eff_style = replace(style_cfg, minor_interval=am, major_every=ame)
+                refreshed = generate_contours(active_dem, eff_style)
                 st.session_state["active_contours"] = refreshed
-                st.session_state["active_style"] = style_cfg
+                st.session_state["active_style"] = eff_style
                 st.session_state["export_cache"] = {}
                 active_contours = refreshed
             except Exception as exc:
                 st.error(f"Update failed: {exc}")
 
         render_style: ContourStyleConfig = st.session_state.get("active_style") or style_cfg
+        is_dark_canvas = cad_theme != "Light Paper Print Layout"
+
         cad_png = render_cad_preview_png(
             active_contours,
             render_style,
-            dark_mode=(cad_theme == "Dark AutoCAD Model-Space"),
+            dark_mode=is_dark_canvas,
+            dem=active_dem,
+            render_mode=cad_theme,
         )
         st.image(cad_png, use_container_width=True)
+
+        # Slope Analytics + Cross-Section Profiles
+        slope_stats = compute_terrain_slope_stats(active_dem)
+        s1, s2, s3, s4 = st.columns(4)
+        s1.markdown(
+            f'<div class="tc-kpi"><div class="tc-kpi-label">Mean Terrain Slope</div>'
+            f'<div class="tc-kpi-val">{slope_stats["mean_slope_deg"]:.1f}°</div></div>',
+            unsafe_allow_html=True,
+        )
+        s2.markdown(
+            f'<div class="tc-kpi"><div class="tc-kpi-label">95th Percentile Slope</div>'
+            f'<div class="tc-kpi-val">{slope_stats["p95_slope_deg"]:.1f}°</div></div>',
+            unsafe_allow_html=True,
+        )
+        s3.markdown(
+            f'<div class="tc-kpi"><div class="tc-kpi-label">Steepest Slope</div>'
+            f'<div class="tc-kpi-val">{slope_stats["max_slope_deg"]:.1f}°</div></div>',
+            unsafe_allow_html=True,
+        )
+        s4.markdown(
+            f'<div class="tc-kpi"><div class="tc-kpi-label">Steep Terrain (≥ 15°)</div>'
+            f'<div class="tc-kpi-val">{slope_stats["steep_pct"]:.1f}% of AOI</div></div>',
+            unsafe_allow_html=True,
+        )
+
+        st.markdown("#### Elevation Cross-Section Profiles")
+        prof_png = render_elevation_profile_png(active_dem, render_style, dark_mode=is_dark_canvas)
+        st.image(prof_png, use_container_width=True)
 
         st.markdown("#### Layer & Attribute Inspector")
         layer_summary = pd.DataFrame(
@@ -1162,7 +1282,7 @@ with tab_cad:
                     "Feature Count": len(active_contours.labels_gdf),
                     "Interval": f"Every {render_style.label_spacing_m:.0f} m" if render_style.show_labels else "Disabled",
                     "Color": render_style.label_color,
-                    "Pattern": f"Text ({render_style.label_cad_height:g} m CAD)",
+                    "Pattern": f"MTEXT ({render_style.label_cad_height:g} m CAD)",
                 },
                 {
                     "Layer": "AOI_BOUNDARY",
@@ -1186,7 +1306,7 @@ with tab_cad:
 with tab_export:
     if active_dem is None or active_contours is None:
         st.info(
-            "Generate contours first to unlock AutoCAD `.dxf`, Shapefile `.shp`, "
+            "Generate contours first to unlock AutoCAD `.dxf`, Shapefile `.shp` (with QGIS `.qml` style), "
             "GeoPackage `.gpkg`, Esri File Geodatabase `.gdb`, Google Earth `.kmz`, and GeoTIFF exports."
         )
     else:
@@ -1199,16 +1319,41 @@ with tab_export:
         exp_style = replace(base_exp_style, kmz_clamp_to_ground=kmz_clamp.startswith("Drape"))
 
         st.caption(
-            f"Export CRS: **EPSG:{active_contours.crs_epsg}** (Vector GIS/CAD & GeoTIFF) • "
+            f"Export CRS: **EPSG:{active_contours.crs_epsg}** (CAD, Shapefile, GPKG, FileGDB, GeoTIFF) • "
             f"**EPSG:4326** (KMZ & GeoJSON) • Smoothing: **{'Yes (' + exp_style.smoothing_strength + ')' if exp_style.smoothing_enabled else 'No (Raw)'}**"
         )
 
+        # Master Complete Bundle Card
+        st.markdown(
+            '<div class="tc-bundle-card">'
+            '<div class="tc-export-title">📦 Complete CAD + GIS Project Bundle (.zip)</div>'
+            '<div class="tc-export-desc">One-click archive containing AutoCAD .DXF (with masked MTEXT labels), Shapefile + QGIS .QML auto-style, GeoPackage, Esri FileGDB, Google Earth .KMZ, GeoJSON, DEM &amp; Hillshade GeoTIFFs, and Summary Report.</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+        bundle_bytes = _get_or_build_export(
+            f"bundle_{exp_style.kmz_clamp_to_ground}",
+            lambda: export_complete_bundle_zip_bytes(active_dem, active_contours, exp_style),
+            active_contours,
+            exp_style,
+        )
+        if bundle_bytes:
+            st.download_button(
+                f"⬇️ Download Complete CAD + GIS Bundle{_fmt_size(bundle_bytes)}",
+                data=bundle_bytes,
+                file_name="terracontour_complete_bundle.zip",
+                mime="application/zip",
+                type="primary",
+                use_container_width=True,
+            )
+
+        st.markdown("---")
         e1, e2 = st.columns(2)
 
         with e1:
             st.markdown(
                 '<div class="tc-export-card"><div class="tc-export-title">📐 AutoCAD Drawing (.dxf)</div>'
-                '<div class="tc-export-desc">3D layered polylines (CONTOUR_MAJOR, CONTOUR_MINOR, AOI_BOUNDARY) with true Z elevations, custom colors, dashed linetypes, and rotated elevation TEXT labels.</div></div>',
+                '<div class="tc-export-desc">3D layered polylines (CONTOUR_MAJOR, CONTOUR_MINOR, AOI_BOUNDARY) with true Z elevations, custom colors, dashed linetypes, and background-masked MTEXT elevation labels.</div></div>',
                 unsafe_allow_html=True,
             )
             dxf_bytes = _get_or_build_export(
@@ -1216,7 +1361,7 @@ with tab_export:
             )
             if dxf_bytes:
                 st.download_button(
-                    "Download AutoCAD .DXF",
+                    f"Download AutoCAD .DXF{_fmt_size(dxf_bytes)}",
                     data=dxf_bytes,
                     file_name="terracontour_3d.dxf",
                     mime="application/dxf",
@@ -1224,16 +1369,16 @@ with tab_export:
                 )
 
             st.markdown(
-                '<div class="tc-export-card"><div class="tc-export-title">🗂️ Esri Shapefile Bundle (.shp.zip)</div>'
-                '<div class="tc-export-desc">3D PolylineZ contours.shp + contour_labels.shp + aoi_boundary.shp with .prj projection and attribute table.</div></div>',
+                '<div class="tc-export-card"><div class="tc-export-title">🗂️ Esri Shapefile + QGIS Style (.shp.zip)</div>'
+                '<div class="tc-export-desc">3D PolylineZ contours.shp + contours.qml (auto-styles Major/Minor colors &amp; labels in QGIS) + contour_labels.shp + aoi_boundary.shp.</div></div>',
                 unsafe_allow_html=True,
             )
             shp_bytes = _get_or_build_export(
-                "shp", lambda: export_shapefile_zip_bytes(active_contours), active_contours, exp_style
+                "shp", lambda: export_shapefile_zip_bytes(active_contours, style=exp_style), active_contours, exp_style
             )
             if shp_bytes:
                 st.download_button(
-                    "Download Shapefile .ZIP",
+                    f"Download Shapefile .ZIP{_fmt_size(shp_bytes)}",
                     data=shp_bytes,
                     file_name="terracontour_shapefiles.zip",
                     mime="application/zip",
@@ -1253,7 +1398,7 @@ with tab_export:
             )
             if kmz_bytes:
                 st.download_button(
-                    "Download Google Earth .KMZ",
+                    f"Download Google Earth .KMZ{_fmt_size(kmz_bytes)}",
                     data=kmz_bytes,
                     file_name="terracontour.kmz",
                     mime="application/vnd.google-earth.kmz",
@@ -1270,7 +1415,7 @@ with tab_export:
             )
             if geojson_bytes:
                 st.download_button(
-                    "Download .GEOJSON",
+                    f"Download .GEOJSON{_fmt_size(geojson_bytes)}",
                     data=geojson_bytes,
                     file_name="terracontour.geojson",
                     mime="application/geo+json",
@@ -1288,7 +1433,7 @@ with tab_export:
             )
             if gpkg_bytes:
                 st.download_button(
-                    "Download GeoPackage .GPKG",
+                    f"Download GeoPackage .GPKG{_fmt_size(gpkg_bytes)}",
                     data=gpkg_bytes,
                     file_name="terracontour.gpkg",
                     mime="application/geopackage+sqlite3",
@@ -1305,7 +1450,7 @@ with tab_export:
             )
             if gdb_bytes:
                 st.download_button(
-                    "Download Esri FileGDB .GDB.ZIP",
+                    f"Download Esri FileGDB .GDB.ZIP{_fmt_size(gdb_bytes)}",
                     data=gdb_bytes,
                     file_name="terracontour_filegdb.gdb.zip",
                     mime="application/zip",
@@ -1325,7 +1470,7 @@ with tab_export:
             )
             if dem_tif_bytes:
                 st.download_button(
-                    "Download DEM .TIF",
+                    f"Download DEM .TIF{_fmt_size(dem_tif_bytes)}",
                     data=dem_tif_bytes,
                     file_name="terracontour_dem.tif",
                     mime="image/tiff",
@@ -1345,7 +1490,7 @@ with tab_export:
             )
             if hs_tif_bytes:
                 st.download_button(
-                    "Download Hillshade .TIF",
+                    f"Download Hillshade .TIF{_fmt_size(hs_tif_bytes)}",
                     data=hs_tif_bytes,
                     file_name="terracontour_hillshade.tif",
                     mime="image/tiff",

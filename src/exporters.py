@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import io
 import tempfile
 import zipfile
@@ -12,7 +13,6 @@ import geopandas as gpd
 import numpy as np
 import rasterio
 import simplekml
-from ezdxf.enums import TextEntityAlignment
 from rasterio.features import geometry_mask
 
 from src.models import ContourResult, ContourStyleConfig, DEMFetchResult
@@ -152,7 +152,7 @@ def export_dxf_bytes(
                 dxfattribs={"layer": "AOI_BOUNDARY", "elevation": 0.0},
             )
 
-    # Elevation labels along Major Contours
+    # Elevation labels along Major Contours (MTEXT with optional CAD background mask)
     if style.show_labels and not result.labels_gdf.empty:
         text_height = (
             max(site_span * 0.008, 0.00005)
@@ -164,18 +164,18 @@ def export_dxf_bytes(
             if pt is None or pt.is_empty:
                 continue
             elev = float(row["ELEV"])
-            txt = msp.add_text(
+            mt = msp.add_mtext(
                 str(row["TEXT"]),
-                height=text_height,
                 dxfattribs={
                     "layer": "CONTOUR_LABELS",
+                    "char_height": text_height,
+                    "attachment_point": 5,  # Middle Center
                     "rotation": float(row["ANGLE"]),
                 },
             )
-            txt.set_placement(
-                (float(pt.x), float(pt.y), elev),
-                align=TextEntityAlignment.MIDDLE_CENTER,
-            )
+            mt.set_location((float(pt.x), float(pt.y), elev))
+            if style.label_halo:
+                mt.set_bg_color("canvas", scale=1.35)
 
     try:
         from ezdxf import zoom
@@ -194,8 +194,71 @@ def _prepare_shp_safe_gdf(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gdf.copy()
 
 
-def export_shapefile_zip_bytes(result: ContourResult) -> bytes:
-    """Export 3D contours, labels, and AOI boundary as a zipped Esri Shapefile bundle."""
+def export_qgis_qml_bytes(style: ContourStyleConfig) -> bytes:
+    """Generate a QGIS .qml style file matching Major/Minor lines and curved labels."""
+    major_rgb = ",".join(str(c) for c in _hex_to_rgb(style.major_color)) + ",255"
+    minor_rgb = ",".join(str(c) for c in _hex_to_rgb(style.minor_color)) + ",255"
+    label_rgb = ",".join(str(c) for c in _hex_to_rgb(style.label_color)) + ",255"
+    halo_rgb = ",".join(str(c) for c in _hex_to_rgb(style.label_halo_color)) + ",255"
+    major_w = f"{max(0.2, style.major_width * 0.25):.2f}"
+    minor_w = f"{max(0.15, style.minor_width * 0.22):.2f}"
+    major_pen = "dash" if style.major_line_style == "Dashed" else "solid"
+    minor_pen = "dash" if style.minor_line_style == "Dashed" else "solid"
+    labels_enabled = "1" if style.show_labels else "0"
+    buffer_draw = "1" if style.label_halo else "0"
+    font_sz = f"{style.label_font_size:.1f}"
+
+    qml = f"""<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis version="3.34" styleCategories="Symbology|Labeling">
+  <renderer-v2 type="categorizedSymbol" attr="IS_MAJOR" forceraster="0" symbollevels="0" enableorderby="0">
+    <categories>
+      <category value="1" symbol="0" label="Major Contours" render="true"/>
+      <category value="0" symbol="1" label="Minor Contours" render="true"/>
+    </categories>
+    <symbols>
+      <symbol name="0" type="line" alpha="1">
+        <layer class="SimpleLine" enabled="1" pass="0" locked="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="{major_rgb}"/>
+            <Option name="line_width" type="QString" value="{major_w}"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+            <Option name="line_style" type="QString" value="{major_pen}"/>
+          </Option>
+        </layer>
+      </symbol>
+      <symbol name="1" type="line" alpha="0.9">
+        <layer class="SimpleLine" enabled="1" pass="0" locked="0">
+          <Option type="Map">
+            <Option name="line_color" type="QString" value="{minor_rgb}"/>
+            <Option name="line_width" type="QString" value="{minor_w}"/>
+            <Option name="line_width_unit" type="QString" value="MM"/>
+            <Option name="line_style" type="QString" value="{minor_pen}"/>
+          </Option>
+        </layer>
+      </symbol>
+    </symbols>
+  </renderer-v2>
+  <labeling type="rule-based">
+    <rules key="{{terracontour-rules}}">
+      <rule filter="&quot;IS_MAJOR&quot; = 1" active="{labels_enabled}" description="Major Contour Elevations">
+        <settings>
+          <text-style fieldName="LABEL" fontSize="{font_sz}" textColor="{label_rgb}" fontWeight="75">
+            <text-buffer bufferDraw="{buffer_draw}" bufferSize="1.0" bufferColor="{halo_rgb}"/>
+          </text-style>
+          <placement placement="3" placementFlags="10" repeatDistance="{style.label_spacing_m:.0f}" repeatDistanceUnit="MapUnit"/>
+        </settings>
+      </rule>
+    </rules>
+  </labeling>
+</qgis>
+"""
+    return qml.encode("utf-8")
+
+
+def export_shapefile_zip_bytes(
+    result: ContourResult, style: ContourStyleConfig | None = None
+) -> bytes:
+    """Export 3D contours, labels, AOI boundary, and QGIS .qml style as a ZIP bundle."""
     with tempfile.TemporaryDirectory() as tmpdir:
         out_dir = Path(tmpdir) / "shapefiles"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -204,6 +267,8 @@ def export_shapefile_zip_bytes(result: ContourResult) -> bytes:
             result.contours_gdf[["ELEV", "TYPE", "IS_MAJOR", "UNIT", "LABEL", "SOURCE", "geometry"]]
         )
         contours_shp.to_file(out_dir / "contours.shp", driver="ESRI Shapefile", engine="pyogrio")
+        if style is not None:
+            (out_dir / "contours.qml").write_bytes(export_qgis_qml_bytes(style))
 
         result.aoi_projected_gdf.to_file(
             out_dir / "aoi_boundary.shp", driver="ESRI Shapefile", engine="pyogrio"
@@ -440,3 +505,46 @@ def export_dem_geotiff_bytes(dem: DEMFetchResult, hillshade: bool = False) -> by
             dst.write(data, 1)
 
         return tif_path.read_bytes()
+
+
+def export_complete_bundle_zip_bytes(
+    dem: DEMFetchResult, result: ContourResult, style: ContourStyleConfig
+) -> bytes:
+    """Create an all-in-one ZIP containing CAD DXF, Shapefile+QML, GPKG, FileGDB, KMZ, GeoJSON & GeoTIFFs."""
+    summary_txt = (
+        f"TerraContour Studio Export Package\n"
+        f"==================================\n"
+        f"Elevation Source : {result.source_name}\n"
+        f"Area             : {dem.area_km2:.3f} km2 ({dem.area_km2 * 100:.1f} ha)\n"
+        f"Output CRS       : {dem.crs_label}\n"
+        f"Grid Pixel Size  : {dem.pixel_size_m:.2f} m\n"
+        f"Elevation Units  : {result.units}\n"
+        f"Elevation Range  : {result.min_elev_display:.2f} .. {result.max_elev_display:.2f} ({result.units})\n"
+        f"Terrain Relief   : {result.relief_display:.2f} ({result.units})\n"
+        f"Minor Interval   : {result.minor_interval:g} {result.units}\n"
+        f"Major Interval   : {result.major_interval:g} {result.units}\n"
+        f"Major / Minor    : {result.major_count} / {result.minor_count} lines\n"
+        f"Total Length     : {result.total_length_km:.2f} km\n"
+        f"Smoothing        : {'Yes (' + style.smoothing_strength + ')' if style.smoothing_enabled else 'No (Raw)'}\n"
+    )
+
+    bundle_buf = io.BytesIO()
+    with zipfile.ZipFile(bundle_buf, "w", compression=zipfile.ZIP_DEFLATED) as out_zf:
+        out_zf.writestr("EXPORT_SUMMARY.txt", summary_txt.encode("utf-8"))
+        out_zf.writestr("cad/terracontour_3d.dxf", export_dxf_bytes(result, style))
+        out_zf.writestr("gis_geopackage/terracontour.gpkg", export_geopackage_bytes(result))
+        out_zf.writestr("gis_geojson/terracontour.geojson", export_geojson_bytes(result))
+        out_zf.writestr("google_earth/terracontour.kmz", export_kmz_bytes(result, style))
+        out_zf.writestr("raster/terracontour_dem.tif", export_dem_geotiff_bytes(dem, hillshade=False))
+        out_zf.writestr("raster/terracontour_hillshade.tif", export_dem_geotiff_bytes(dem, hillshade=True))
+
+        # Unpack Shapefile+QML and FileGDB into neat subfolders inside the master bundle
+        with zipfile.ZipFile(io.BytesIO(export_shapefile_zip_bytes(result, style=style))) as shp_zf:
+            for member in shp_zf.namelist():
+                out_zf.writestr(f"gis_shapefile/{member}", shp_zf.read(member))
+
+        with zipfile.ZipFile(io.BytesIO(export_filegdb_zip_bytes(result))) as gdb_zf:
+            for member in gdb_zf.namelist():
+                out_zf.writestr(f"gis_filegdb/{member}", gdb_zf.read(member))
+
+    return bundle_buf.getvalue()

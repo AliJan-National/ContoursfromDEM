@@ -1,4 +1,4 @@
-"""QGIS/CAD vector previews, live style swatch cards, and Folium DEM overlays."""
+"""QGIS/CAD vector previews, terrain profiles, slope stats, and Folium overlays."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ from rasterio.warp import reproject
 
 from src.contours import format_elevation_label
 from src.models import ContourResult, ContourStyleConfig, DEMFetchResult
+
+_METERS_TO_FEET = 3.280839895013123
 
 
 def build_style_swatch_html(
@@ -54,43 +56,40 @@ def build_style_swatch_html(
     background:{bg};
     border:1px solid {border_col};
     border-radius:10px;
-    padding:10px 12px 8px 12px;
-    margin:6px 0 12px 0;
+    padding:9px 11px 8px 11px;
+    margin:6px 0 10px 0;
 ">
-  <div style="font-size:11px;font-weight:600;color:{title_col};letter-spacing:0.06em;text-transform:uppercase;margin-bottom:6px;">
+  <div style="font-size:10.5px;font-weight:600;color:{title_col};letter-spacing:0.06em;text-transform:uppercase;margin-bottom:5px;">
     Live Line &amp; Label Style Preview
   </div>
-  <svg viewBox="0 0 360 105" width="100%" height="96" xmlns="http://www.w3.org/2000/svg"
+  <svg viewBox="0 0 360 100" width="100%" height="90" xmlns="http://www.w3.org/2000/svg"
        style="display:block;border-radius:6px;background:{bg};">
     <defs>
       <pattern id="cadgrid" width="24" height="24" patternUnits="userSpaceOnUse">
         <path d="M 24 0 L 0 0 0 24" fill="none" stroke="{grid_col}" stroke-width="1"/>
       </pattern>
     </defs>
-    <rect width="360" height="105" fill="url(#cadgrid)" />
+    <rect width="360" height="100" fill="url(#cadgrid)" />
 
-    <!-- Minor Contours -->
-    <path d="M 10 22 Q 110 8, 210 24 T 350 18" fill="none"
+    <path d="M 10 20 Q 110 7, 210 22 T 350 17" fill="none"
           stroke="{html.escape(style.minor_color)}"
           stroke-width="{style.minor_width}"
           stroke-linecap="round" {minor_dash} />
-    <path d="M 10 86 Q 130 72, 240 88 T 350 80" fill="none"
+    <path d="M 10 82 Q 130 69, 240 84 T 350 77" fill="none"
           stroke="{html.escape(style.minor_color)}"
           stroke-width="{style.minor_width}"
           stroke-linecap="round" {minor_dash} />
 
-    <!-- Major Contour -->
-    <path d="M 10 54 Q 115 36, 215 56 T 350 48" fill="none"
+    <path d="M 10 51 Q 115 34, 215 53 T 350 45" fill="none"
           stroke="{html.escape(style.major_color)}"
           stroke-width="{style.major_width}"
           stroke-linecap="round" {major_dash} />
 
-    <!-- Contour Label Sample -->
     {"" if not style.show_labels else f'''
-    <text x="176" y="49"
+    <text x="176" y="46"
           text-anchor="middle"
           dominant-baseline="central"
-          transform="rotate(-4 176 49)"
+          transform="rotate(-4 176 46)"
           font-family="ui-monospace, SFMono-Regular, Consolas, monospace"
           font-size="{font_px:.1f}"
           font-weight="700"
@@ -98,9 +97,8 @@ def build_style_swatch_html(
           {halo_attr}>{lbl_text}</text>
     '''}
 
-    <!-- Legend Callouts -->
-    <text x="14" y="13" font-size="9" font-family="sans-serif" fill="{title_col}">Minor ({style.minor_line_style})</text>
-    <text x="14" y="42" font-size="9" font-family="sans-serif" fill="{html.escape(style.major_color)}" font-weight="600">Major ({style.major_line_style})</text>
+    <text x="14" y="12" font-size="9" font-family="sans-serif" fill="{title_col}">Minor ({style.minor_line_style})</text>
+    <text x="14" y="40" font-size="9" font-family="sans-serif" fill="{html.escape(style.major_color)}" font-weight="600">Major ({style.major_line_style})</text>
   </svg>
 </div>
 """
@@ -142,7 +140,6 @@ def build_dem_overlay_image(
     if not np.any(valid):
         return rgba, [[min_lat, min_lon], [max_lat, max_lon]]
 
-    # Local hillshade in WGS84 overlay resolution
     from src.dem_fetcher import compute_hillshade
 
     mid_lat = 0.5 * (min_lat + max_lat)
@@ -165,7 +162,7 @@ def build_dem_overlay_image(
         rgba[..., 3] = np.where(valid, 145, 0)
     else:
         cmap = plt.get_cmap("terrain")
-        colored = cmap(np.nan_to_num(norm_e, nan=0.0))  # (H, W, 4) float 0..1
+        colored = cmap(np.nan_to_num(norm_e, nan=0.0))
         shade_boost = 0.55 + 0.65 * hs[..., None]
         rgb = np.clip(colored[..., :3] * shade_boost * 255.0, 0, 255).astype(np.uint8)
         rgba[..., :3] = rgb
@@ -174,21 +171,84 @@ def build_dem_overlay_image(
     return rgba, [[min_lat, min_lon], [max_lat, max_lon]]
 
 
+def compute_terrain_slope_stats(dem: DEMFetchResult) -> dict[str, float]:
+    """Compute slope statistics (degrees) strictly inside the AOI."""
+    elev = dem.elevation.astype(np.float32)
+    valid = ~np.isnan(elev)
+    if not np.any(valid):
+        return {"mean_slope_deg": 0.0, "max_slope_deg": 0.0, "p95_slope_deg": 0.0, "steep_pct": 0.0}
+
+    filled = np.where(valid, elev, float(np.nanmedian(elev)))
+    spacing = max(float(dem.pixel_size_m), 1.0)
+    dy, dx = np.gradient(filled, spacing, spacing)
+    slope_deg = np.rad2deg(np.arctan(np.hypot(dx, dy)))
+
+    inside_mask = ~geometry_mask(
+        [dem.aoi_projected],
+        out_shape=elev.shape,
+        transform=dem.transform,
+        invert=False,
+        all_touched=True,
+    )
+    vals = slope_deg[inside_mask & valid]
+    if vals.size == 0:
+        vals = slope_deg[valid]
+
+    return {
+        "mean_slope_deg": float(np.mean(vals)),
+        "max_slope_deg": float(np.max(vals)),
+        "p95_slope_deg": float(np.percentile(vals, 95)),
+        "steep_pct": float(np.mean(vals >= 15.0) * 100.0),
+    }
+
+
 def render_cad_preview_png(
     result: ContourResult,
     style: ContourStyleConfig,
     dark_mode: bool = True,
+    dem: DEMFetchResult | None = None,
+    render_mode: str | None = None,
 ) -> bytes:
-    """Render a CAD Model-Space / QGIS Layout preview PNG with contours, labels, and scale bar."""
-    bg_color = "#080E1A" if dark_mode else "#FFFFFF"
-    axes_bg = "#0B1220" if dark_mode else "#F8FAFC"
-    fg_color = "#CBD5E1" if dark_mode else "#1E293B"
-    grid_color = "#1E293B" if dark_mode else "#CBD5E1"
-    aoi_color = "#22D3EE" if dark_mode else "#0284C7"
+    """Render CAD Model-Space, Paper Layout, or Shaded-Relief Contour preview PNG."""
+    mode = render_mode or ("Dark AutoCAD Model-Space" if dark_mode else "Light Paper Print Layout")
+    is_dark = mode != "Light Paper Print Layout"
+
+    bg_color = "#080E1A" if is_dark else "#FFFFFF"
+    axes_bg = "#0B1220" if is_dark else "#F8FAFC"
+    fg_color = "#CBD5E1" if is_dark else "#1E293B"
+    grid_color = "#1E293B" if is_dark else "#CBD5E1"
+    aoi_color = "#22D3EE" if is_dark else "#0284C7"
 
     fig, ax = plt.subplots(figsize=(10.5, 7.2), dpi=160)
     fig.patch.set_facecolor(bg_color)
     ax.set_facecolor(axes_bg)
+
+    # Optional Shaded Relief Background inside AOI
+    if mode == "Shaded Relief + Contours" and dem is not None:
+        rows, cols = dem.elevation.shape
+        t = dem.transform
+        extent = [t.c, t.c + cols * t.a, t.f + rows * t.e, t.f]
+        inside_mask = ~geometry_mask(
+            [dem.aoi_projected],
+            out_shape=(rows, cols),
+            transform=t,
+            invert=False,
+            all_touched=True,
+        )
+        valid = inside_mask & ~np.isnan(dem.elevation)
+        if np.any(valid):
+            vmin = float(np.nanpercentile(dem.elevation[valid], 2))
+            vmax = float(np.nanpercentile(dem.elevation[valid], 98))
+            span = max(vmax - vmin, 1.0)
+            norm_e = np.clip((dem.elevation - vmin) / span, 0.0, 1.0)
+            hs = dem.hillshade.astype(np.float32) / 255.0
+            cmap = plt.get_cmap("terrain")
+            colored = cmap(np.nan_to_num(norm_e, nan=0.0))
+            shade_boost = 0.55 + 0.65 * hs[..., None]
+            rgba = np.zeros((rows, cols, 4), dtype=np.float32)
+            rgba[..., :3] = np.clip(colored[..., :3] * shade_boost, 0.0, 1.0)
+            rgba[..., 3] = np.where(valid, 0.78, 0.0)
+            ax.imshow(rgba, extent=extent, origin="upper", interpolation="bilinear", zorder=1.5)
 
     # Minor contours
     minor_gdf = result.contours_gdf[result.contours_gdf["IS_MAJOR"] == 0]
@@ -273,7 +333,7 @@ def render_cad_preview_png(
 
     unit_short = "m" if result.units == "Meters" else "ft"
     ax.set_title(
-        f"CAD / Vector Model Preview  |  {result.source_name}  |  "
+        f"{mode}  |  {result.source_name}  |  "
         f"Minor: {result.minor_interval:g}{unit_short}  •  Major: {result.major_interval:g}{unit_short}",
         color=fg_color,
         fontsize=10,
@@ -281,7 +341,6 @@ def render_cad_preview_png(
         pad=10,
     )
 
-    # North Arrow (top-right inside axes)
     ax.annotate(
         "N",
         xy=(0.96, 0.94),
@@ -297,7 +356,6 @@ def render_cad_preview_png(
         zorder=6,
     )
 
-    # Simple Scale Bar (bottom-left inside axes) for projected meters
     if result.crs_epsg != 4326:
         raw_bar = span_x * 0.2
         nice_bars = [50, 100, 200, 250, 500, 1000, 2000, 2500, 5000]
@@ -321,5 +379,58 @@ def render_cad_preview_png(
     plt.tight_layout()
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=160, facecolor=bg_color)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def render_elevation_profile_png(
+    dem: DEMFetchResult,
+    style: ContourStyleConfig,
+    dark_mode: bool = True,
+) -> bytes:
+    """Render West->East and South->North centerline terrain elevation cross-sections."""
+    bg = "#080E1A" if dark_mode else "#FFFFFF"
+    axes_bg = "#0B1220" if dark_mode else "#F8FAFC"
+    fg = "#CBD5E1" if dark_mode else "#1E293B"
+    grid_c = "#1E293B" if dark_mode else "#CBD5E1"
+
+    factor = _METERS_TO_FEET if style.units == "Feet" else 1.0
+    unit_short = "m" if style.units == "Meters" else "ft"
+
+    elev = dem.elevation.astype(np.float32) * factor
+    rows, cols = elev.shape
+    mid_r = rows // 2
+    mid_c = cols // 2
+
+    we_prof = elev[mid_r, :]
+    sn_prof = elev[::-1, mid_c]  # South -> North
+
+    dist_we_km = np.arange(cols) * dem.pixel_size_m / 1000.0
+    dist_sn_km = np.arange(rows) * dem.pixel_size_m / 1000.0
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 3.0), dpi=150, sharey=True)
+    fig.patch.set_facecolor(bg)
+
+    for ax, xs, ys, title, col in (
+        (ax1, dist_we_km, we_prof, "West → East Centerline Profile", style.major_color),
+        (ax2, dist_sn_km, sn_prof, "South → North Centerline Profile", style.minor_color),
+    ):
+        ax.set_facecolor(axes_bg)
+        valid = ~np.isnan(ys)
+        if np.any(valid):
+            baseline = float(np.nanmin(ys[valid])) - max(2.0, (float(np.nanmax(ys[valid])) - float(np.nanmin(ys[valid]))) * 0.08)
+            ax.plot(xs[valid], ys[valid], color=col, linewidth=2.0)
+            ax.fill_between(xs[valid], baseline, ys[valid], color=col, alpha=0.18)
+        ax.set_title(title, color=fg, fontsize=9.5, fontweight="bold")
+        ax.set_xlabel("Distance (km)", color=fg, fontsize=8)
+        ax.grid(True, color=grid_c, linestyle=":", linewidth=0.7, alpha=0.8)
+        ax.tick_params(colors=fg, labelsize=8)
+        for spine in ax.spines.values():
+            spine.set_edgecolor(grid_c)
+
+    ax1.set_ylabel(f"Elevation ({unit_short})", color=fg, fontsize=8.5)
+    plt.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, facecolor=bg)
     plt.close(fig)
     return buf.getvalue()

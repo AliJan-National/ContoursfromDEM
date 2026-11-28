@@ -21,14 +21,15 @@ A **QGIS & AutoCAD-inspired Streamlit web application** that streams free global
   - **OpenTopography Global DEM API** — Optional free API key support (`OPENTOPO_API_KEY` in Streamlit secrets or sidebar)
   - **Upload Custom DEM/DSM GeoTIFF (`.tif`)** — Use drone/UAV, LiDAR, or 12.5 m ALOS PALSAR local rasters
 - **QGIS / CAD Contour & Label Styling:**
-  - Units in **Meters** or **Feet**
-  - Custom Minor Interval & Major Index Frequency
-  - **Smoothing (`Yes` / `No`)** dropdown with Light / Medium / Strong control
+  - **Auto (Best Fit)** or **Custom** contour intervals in **Meters** or **Feet**
+  - **Smoothing (`Yes` / `No`)** dropdown with cubic upsampling, Gaussian terrain smoothing, Chaikin curve smoothing, and micro-loop noise filtering
   - Major & Minor Color Pickers, Line Widths, and Solid / Dashed line patterns
-  - Contour Elevation Label text color, font size, CAD text height, unit suffix, spacing, and halo outline — with an **instant SVG style preview** + **CAD Model-Space Preview**
+  - Collision-free contour elevation labels placed on the straightest contour arcs (with text color, font size, CAD text height, unit suffix, spacing, and halo/CAD background mask)
+  - **Terrain Analytics:** Shaded Relief + Contours print view, West→East / South→North elevation cross-section profiles, and slope analytics
 - **Multi-Format GIS & CAD Exports:**
-  - **AutoCAD `.dxf`** (layered `CONTOUR_MAJOR`, `CONTOUR_MINOR`, `CONTOUR_LABELS`, `AOI_BOUNDARY` with 3D Z elevations)
-  - **Esri Shapefile `.shp` (`.zip`)** (`PolylineZ` + `.prj` + `.cpg`)
+  - **Complete CAD + GIS Bundle (`.zip`)** — one-click archive containing all vector, CAD, raster, and style deliverables
+  - **AutoCAD `.dxf`** (layered `CONTOUR_MAJOR`, `CONTOUR_MINOR`, `CONTOUR_LABELS`, `AOI_BOUNDARY` with 3D Z elevations & masked `MTEXT` labels)
+  - **Esri Shapefile `.shp` (`.zip`)** (`PolylineZ` + `.prj` + `.cpg` + auto-generated **QGIS `.qml`** style file)
   - **OGC GeoPackage `.gpkg`** (multi-layer vector database)
   - **Esri File Geodatabase `.gdb.zip`** (`OpenFileGDB` feature classes)
   - **Google Earth `.kmz`** (styled Major/Minor folders + floating elevation labels)

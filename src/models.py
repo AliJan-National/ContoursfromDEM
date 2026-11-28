@@ -168,6 +168,10 @@ class ContourStyleConfig:
     label_cad_height: float = 8.0
     kmz_clamp_to_ground: bool = True
 
+    # Engineering cleanup & CAD refinement
+    min_contour_length_m: float = 60.0
+    simplify_tolerance_m: float = 0.0
+
 
 @dataclass
 class DEMFetchResult:

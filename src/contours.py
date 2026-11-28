@@ -1,4 +1,4 @@
-"""Contour extraction, smoothing, AOI clipping, and label placement."""
+"""Contour extraction, Chaikin/Gaussian smoothing, noise cleanup, and smart labeling."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from shapely.geometry import GeometryCollection, LineString, MultiLineString, Po
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import transform as shapely_transform
 
-from src.models import ContourResult, ContourStyleConfig, DEMFetchResult
+from src.models import ContourResult, ContourStyleConfig, DEMFetchResult, UnitType
 
 _METERS_TO_FEET = 3.280839895013123
 _MAX_CONTOUR_LEVELS = 600
@@ -27,6 +27,25 @@ _SMOOTH_SIGMAS = {
     "Medium": 1.35,
     "Strong": 2.1,
 }
+
+_NICE_INTERVALS = [0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0]
+
+
+def suggest_contour_interval(
+    min_elev_m: float, max_elev_m: float, units: UnitType = "Meters"
+) -> tuple[float, int]:
+    """Recommend a clean cartographic (minor_interval, major_every) for a DEM relief."""
+    factor = _METERS_TO_FEET if units == "Feet" else 1.0
+    relief = max((max_elev_m - min_elev_m) * factor, 1.0)
+    raw = relief / 25.0
+    minor = min(_NICE_INTERVALS, key=lambda val: abs(val - raw))
+    if minor in (0.25, 2.0, 20.0, 200.0):
+        major_every = 5
+    elif minor in (25.0,):
+        major_every = 4
+    else:
+        major_every = 5
+    return float(minor), major_every
 
 
 def format_elevation_label(
@@ -73,7 +92,6 @@ def _prepare_elevation_grid(
         return grid, transform
 
     rows, cols = grid.shape
-    # Upsample coarse grids by 2x via cubic interpolation for crisp CAD curves
     if max(rows, cols) <= 480:
         new_rows = rows * 2
         new_cols = cols * 2
@@ -103,6 +121,41 @@ def _prepare_elevation_grid(
     return grid, transform
 
 
+def _chaikin_smooth_line(line: LineString, passes: int = 1) -> LineString:
+    """Apply Chaikin corner-cutting while preserving open endpoints and closed loops."""
+    coords = np.asarray(line.coords, dtype=np.float64)[:, :2]
+    if len(coords) < 4 or passes < 1:
+        return line
+
+    is_closed = bool(np.allclose(coords[0], coords[-1], atol=1e-7))
+    pts = coords[:-1] if is_closed else coords
+
+    for _ in range(passes):
+        if len(pts) < 3:
+            break
+        if is_closed:
+            nxt = np.roll(pts, -1, axis=0)
+            q = 0.75 * pts + 0.25 * nxt
+            r = 0.25 * pts + 0.75 * nxt
+            new_pts = np.empty((len(pts) * 2, 2), dtype=np.float64)
+            new_pts[0::2] = q
+            new_pts[1::2] = r
+            pts = new_pts
+        else:
+            p0 = pts[:-1]
+            p1 = pts[1:]
+            q = 0.75 * p0 + 0.25 * p1
+            r = 0.25 * p0 + 0.75 * p1
+            inner = np.empty((len(p0) * 2, 2), dtype=np.float64)
+            inner[0::2] = q
+            inner[1::2] = r
+            pts = np.vstack([pts[0:1], inner, pts[-1:]])
+
+    if is_closed:
+        pts = np.vstack([pts, pts[0:1]])
+    return LineString(pts)
+
+
 def _iter_clipped_linestrings(
     geom: BaseGeometry, min_length: float
 ) -> Iterable[LineString]:
@@ -127,7 +180,7 @@ def _readable_tangent_angle(line: LineString, dist: float) -> float:
     total_len = line.length
     if total_len <= 0:
         return 0.0
-    delta = min(total_len * 0.02, 15.0)
+    delta = min(total_len * 0.025, 18.0)
     d1 = max(0.0, dist - delta)
     d2 = min(total_len, dist + delta)
     if d2 <= d1:
@@ -144,6 +197,52 @@ def _readable_tangent_angle(line: LineString, dist: float) -> float:
     elif angle < -90.0:
         angle += 180.0
     return angle
+
+
+def _straightness_score(line: LineString, dist: float, span: float) -> float:
+    """Return local straightness score in [-1, 1]; higher means straighter arc."""
+    total_len = line.length
+    if total_len <= 0:
+        return 0.0
+    d0 = max(0.0, dist - span)
+    d1 = dist
+    d2 = min(total_len, dist + span)
+    if d1 <= d0 or d2 <= d1:
+        return 0.0
+    p0 = line.interpolate(d0)
+    p1 = line.interpolate(d1)
+    p2 = line.interpolate(d2)
+    v1x, v1y = p1.x - p0.x, p1.y - p0.y
+    v2x, v2y = p2.x - p1.x, p2.y - p1.y
+    n1 = math.hypot(v1x, v1y)
+    n2 = math.hypot(v2x, v2y)
+    if n1 < 1e-12 or n2 < 1e-12:
+        return 0.0
+    return (v1x * v2x + v1y * v2y) / (n1 * n2)
+
+
+def _pick_best_label_distances(
+    line: LineString, spacing_eff: float, span: float
+) -> list[float]:
+    """Choose straightest candidate distances along a major contour line."""
+    seg_len = float(line.length)
+    n_labels = min(6, max(1, int(seg_len // spacing_eff)))
+    win_width = seg_len / (n_labels + 1)
+    chosen: list[float] = []
+    for idx in range(1, n_labels + 1):
+        center_d = seg_len * (idx / (n_labels + 1))
+        # Search a small window around center_d for the straightest local placement
+        offsets = (-0.22, -0.11, 0.0, 0.11, 0.22)
+        best_d = center_d
+        best_score = -2.0
+        for off in offsets:
+            cand_d = max(seg_len * 0.06, min(seg_len * 0.94, center_d + off * win_width))
+            score = _straightness_score(line, cand_d, span=span)
+            if score > best_score:
+                best_score = score
+                best_d = cand_d
+        chosen.append(best_d)
+    return chosen
 
 
 def _reproject_gdf_preserve_z(
@@ -188,7 +287,6 @@ def generate_contours(
 
     x_centers = transform.c + (np.arange(cols) + 0.5) * transform.a
     y_centers_desc = transform.f + (np.arange(rows) + 0.5) * transform.e
-    # contourpy requires ascending x and ascending y
     y_centers = y_centers_desc[::-1]
     grid_asc = grid[::-1, :]
 
@@ -204,14 +302,13 @@ def generate_contours(
     k_start = int(math.ceil(min_disp / style.minor_interval))
     k_end = int(math.floor(max_disp / style.minor_interval))
     if k_end < k_start:
-        # Fallback to a single mid-elevation contour if relief < minor_interval
         mid_k = int(round(0.5 * (min_disp + max_disp) / style.minor_interval))
         k_start = mid_k
         k_end = mid_k
 
     level_count = k_end - k_start + 1
     if level_count > _MAX_CONTOUR_LEVELS:
-        suggested = round(relief_disp / 120.0, 1)
+        suggested, _ = suggest_contour_interval(dem.min_elev_m, dem.max_elev_m, style.units)
         raise ValueError(
             f"Interval {style.minor_interval:g} {style.units} produces {level_count} contour levels "
             f"(relief {relief_disp:.1f} {style.units}), exceeding the safety limit of {_MAX_CONTOUR_LEVELS}. "
@@ -231,15 +328,29 @@ def generate_contours(
     crs = CRS.from_epsg(dem.crs_epsg)
     is_geo = crs.is_geographic
     min_seg_len = 0.00005 if is_geo else max(dem.pixel_size_m * 0.4, 1.0)
+    min_loop_len = (
+        (style.min_contour_length_m / 111_000.0 if is_geo else style.min_contour_length_m)
+        if style.min_contour_length_m > 0
+        else 0.0
+    )
+    simplify_tol = (
+        (style.simplify_tolerance_m / 111_000.0 if is_geo else style.simplify_tolerance_m)
+        if style.simplify_tolerance_m > 0
+        else (0.000002 if is_geo else 0.2)
+    )
+    chaikin_passes = 1 if style.smoothing_enabled else 0
     aoi_proj = dem.aoi_projected
 
     contour_records: list[dict] = []
     label_records: list[dict] = []
+    placed_label_xy: list[tuple[float, float]] = []
 
     spacing_eff = (
         style.label_spacing_m / 111_000.0 if is_geo else max(style.label_spacing_m, 40.0)
     )
-    min_label_line_len = spacing_eff * 0.45
+    min_label_line_len = spacing_eff * 0.42
+    min_label_sep = max(spacing_eff * 0.35, 0.0012 if is_geo else 120.0)
+    straight_span = 0.00025 if is_geo else max(dem.pixel_size_m * 1.2, 25.0)
 
     major_count = 0
     minor_count = 0
@@ -263,6 +374,17 @@ def generate_contours(
             raw_line = LineString(coords)
             clipped = raw_line.intersection(aoi_proj)
             for seg in _iter_clipped_linestrings(clipped, min_length=min_seg_len):
+                # Filter out tiny noisy closed loops while preserving boundary-touching contours
+                if min_loop_len > 0 and seg.is_ring and seg.length < min_loop_len:
+                    continue
+
+                if chaikin_passes > 0:
+                    seg = _chaikin_smooth_line(seg, passes=chaikin_passes)
+                if simplify_tol > 0:
+                    simplified = seg.simplify(simplify_tol, preserve_topology=False)
+                    if isinstance(simplified, LineString) and len(simplified.coords) >= 2:
+                        seg = simplified
+
                 seg_z = _attach_z(seg, elev)
                 seg_len = float(seg.length)
                 total_len_units += seg_len
@@ -287,12 +409,15 @@ def generate_contours(
                 )
 
                 if style.show_labels and is_major and seg_len >= min_label_line_len:
-                    n_labels = max(1, int(seg_len // spacing_eff))
-                    n_labels = min(n_labels, 6)
-                    for idx in range(1, n_labels + 1):
-                        frac = idx / (n_labels + 1)
-                        dist = seg_len * frac
+                    for dist in _pick_best_label_distances(seg, spacing_eff, straight_span):
                         pt = seg.interpolate(dist)
+                        # Enforce 2D label collision separation
+                        if any(
+                            math.hypot(pt.x - px, pt.y - py) < min_label_sep
+                            for px, py in placed_label_xy
+                        ):
+                            continue
+                        placed_label_xy.append((pt.x, pt.y))
                         angle_deg = _readable_tangent_angle(seg, dist)
                         label_records.append(
                             {
@@ -340,7 +465,6 @@ def generate_contours(
     )
 
     if is_geo:
-        # Compute accurate metric length from projected UTM if source CRS was geographic
         from src.geometry import detect_utm_epsg
 
         c = dem.aoi_wgs84.centroid
