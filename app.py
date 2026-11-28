@@ -59,7 +59,7 @@ st.markdown(
     """
 <style>
 .block-container {
-    padding-top: 0.95rem;
+    padding-top: 2.4rem;
     padding-bottom: 1.4rem;
     padding-left: 1.35rem;
     padding-right: 1.35rem;
@@ -421,61 +421,49 @@ def _build_invariant_base_map() -> folium.Map:
         control_scale=True,
     )
 
-    tl_sat = folium.TileLayer(
+    folium.TileLayer(
         tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
         attr="Esri World Imagery",
         name="Satellite Imagery",
         show=True,
-    )
-    tl_sat._id = "esri_sat"
-    tl_sat.add_to(fmap)
+    ).add_to(fmap)
 
-    tl_osm = folium.TileLayer(
+    folium.TileLayer(
         tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
         attr="OpenStreetMap contributors",
         name="OpenStreetMap (Streets)",
         show=False,
-    )
-    tl_osm._id = "osm_streets"
-    tl_osm.add_to(fmap)
+    ).add_to(fmap)
 
-    tl_topo = folium.TileLayer(
+    folium.TileLayer(
         tiles="https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
         attr="OpenTopoMap (CC-BY-SA)",
         name="Topographic (OpenTopoMap)",
         show=False,
-    )
-    tl_topo._id = "open_topo"
-    tl_topo.add_to(fmap)
+    ).add_to(fmap)
 
-    tl_dark = folium.TileLayer(
+    folium.TileLayer(
         tiles="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
         attr="CartoDB Dark Matter",
         name="Dark CAD Base",
         show=False,
-    )
-    tl_dark._id = "carto_dark"
-    tl_dark.add_to(fmap)
+    ).add_to(fmap)
 
-    tl_places = folium.TileLayer(
+    folium.TileLayer(
         tiles="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
         attr="Esri City & Country Labels",
         name="City & Place Labels",
         overlay=True,
         show=True,
-    )
-    tl_places._id = "esri_places"
-    tl_places.add_to(fmap)
+    ).add_to(fmap)
 
-    tl_roads = folium.TileLayer(
+    folium.TileLayer(
         tiles="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}",
         attr="Esri Roads Overlay",
         name="Street & Road Lines",
         overlay=True,
         show=True,
-    )
-    tl_roads._id = "esri_roads"
-    tl_roads.add_to(fmap)
+    ).add_to(fmap)
 
     Draw(
         export=False,
@@ -849,7 +837,7 @@ with st.sidebar:
         min_contour_length_m=float(min_contour_length_m),
     )
 
-    st.markdown(build_style_swatch_html(style_cfg, dark_bg=True), unsafe_allow_html=True)
+    st.html(build_style_swatch_html(style_cfg, dark_bg=True))
 
     # 5. COORDINATE SYSTEM
     st.markdown('<div class="tc-sidebar-section">5. Output Projection (CRS)</div>', unsafe_allow_html=True)

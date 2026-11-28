@@ -51,57 +51,36 @@ def build_style_swatch_html(
             f'stroke-width="4.5" paint-order="stroke" stroke-linejoin="round"'
         )
 
-    return f"""
-<div style="
-    background:{bg};
-    border:1px solid {border_col};
-    border-radius:10px;
-    padding:9px 11px 8px 11px;
-    margin:6px 0 10px 0;
-">
-  <div style="font-size:10.5px;font-weight:600;color:{title_col};letter-spacing:0.06em;text-transform:uppercase;margin-bottom:5px;">
-    Live Line &amp; Label Style Preview
-  </div>
-  <svg viewBox="0 0 360 100" width="100%" height="90" xmlns="http://www.w3.org/2000/svg"
-       style="display:block;border-radius:6px;background:{bg};">
-    <defs>
-      <pattern id="cadgrid" width="24" height="24" patternUnits="userSpaceOnUse">
-        <path d="M 24 0 L 0 0 0 24" fill="none" stroke="{grid_col}" stroke-width="1"/>
-      </pattern>
-    </defs>
-    <rect width="360" height="100" fill="url(#cadgrid)" />
+    label_svg = ""
+    if style.show_labels:
+        label_svg = (
+            f'<text x="176" y="46" text-anchor="middle" dominant-baseline="central" '
+            f'transform="rotate(-4 176 46)" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" '
+            f'font-size="{font_px:.1f}" font-weight="700" fill="{html.escape(style.label_color)}" '
+            f'{halo_attr}>{lbl_text}</text>'
+        )
 
-    <path d="M 10 20 Q 110 7, 210 22 T 350 17" fill="none"
-          stroke="{html.escape(style.minor_color)}"
-          stroke-width="{style.minor_width}"
-          stroke-linecap="round" {minor_dash} />
-    <path d="M 10 82 Q 130 69, 240 84 T 350 77" fill="none"
-          stroke="{html.escape(style.minor_color)}"
-          stroke-width="{style.minor_width}"
-          stroke-linecap="round" {minor_dash} />
-
-    <path d="M 10 51 Q 115 34, 215 53 T 350 45" fill="none"
-          stroke="{html.escape(style.major_color)}"
-          stroke-width="{style.major_width}"
-          stroke-linecap="round" {major_dash} />
-
-    {"" if not style.show_labels else f'''
-    <text x="176" y="46"
-          text-anchor="middle"
-          dominant-baseline="central"
-          transform="rotate(-4 176 46)"
-          font-family="ui-monospace, SFMono-Regular, Consolas, monospace"
-          font-size="{font_px:.1f}"
-          font-weight="700"
-          fill="{html.escape(style.label_color)}"
-          {halo_attr}>{lbl_text}</text>
-    '''}
-
-    <text x="14" y="12" font-size="9" font-family="sans-serif" fill="{title_col}">Minor ({style.minor_line_style})</text>
-    <text x="14" y="40" font-size="9" font-family="sans-serif" fill="{html.escape(style.major_color)}" font-weight="600">Major ({style.major_line_style})</text>
-  </svg>
-</div>
-"""
+    return "".join(
+        [
+            f'<div style="background:{bg};border:1px solid {border_col};border-radius:10px;padding:9px 11px 8px 11px;margin:4px 0 8px 0;">',
+            f'<div style="font-size:10.5px;font-weight:600;color:{title_col};letter-spacing:0.06em;text-transform:uppercase;margin-bottom:5px;">Live Line &amp; Label Style Preview</div>',
+            f'<svg viewBox="0 0 360 100" width="100%" height="90" xmlns="http://www.w3.org/2000/svg" style="display:block;border-radius:6px;background:{bg};">',
+            '<defs>',
+            '<pattern id="cadgrid" width="24" height="24" patternUnits="userSpaceOnUse">',
+            f'<path d="M 24 0 L 0 0 0 24" fill="none" stroke="{grid_col}" stroke-width="1"/>',
+            '</pattern>',
+            '</defs>',
+            '<rect width="360" height="100" fill="url(#cadgrid)" />',
+            f'<path d="M 10 20 Q 110 7, 210 22 T 350 17" fill="none" stroke="{html.escape(style.minor_color)}" stroke-width="{style.minor_width}" stroke-linecap="round" {minor_dash} />',
+            f'<path d="M 10 82 Q 130 69, 240 84 T 350 77" fill="none" stroke="{html.escape(style.minor_color)}" stroke-width="{style.minor_width}" stroke-linecap="round" {minor_dash} />',
+            f'<path d="M 10 51 Q 115 34, 215 53 T 350 45" fill="none" stroke="{html.escape(style.major_color)}" stroke-width="{style.major_width}" stroke-linecap="round" {major_dash} />',
+            label_svg,
+            f'<text x="14" y="12" font-size="9" font-family="sans-serif" fill="{title_col}">Minor ({style.minor_line_style})</text>',
+            f'<text x="14" y="40" font-size="9" font-family="sans-serif" fill="{html.escape(style.major_color)}" font-weight="600">Major ({style.major_line_style})</text>',
+            '</svg>',
+            '</div>',
+        ]
+    )
 
 
 def build_dem_overlay_image(
